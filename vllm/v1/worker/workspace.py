@@ -385,7 +385,6 @@ class WorkspaceManager:
         """
         workspace_id = self._get_workspace_id()
         current_workspace = self._current_workspaces[workspace_id]
-        assert current_workspace is not None
         current_size = self._workspace_size_bytes(current_workspace)
 
         if current_size < required_bytes:
