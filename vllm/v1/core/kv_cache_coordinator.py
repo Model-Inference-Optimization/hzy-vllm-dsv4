@@ -639,7 +639,9 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             pcp_world_size=self.pcp_world_size,
         )
         # Single group: nothing "uncached common" -- no other group to lag it.
-        return hit_blocks, hit_length, 0
+        result = hit_blocks, hit_length, 0
+        kv_soft_checkpoint.register_result(self, block_hashes, result)
+        return result
 
 
 class SpecGroup(NamedTuple):

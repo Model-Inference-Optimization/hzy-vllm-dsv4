@@ -4,6 +4,8 @@
 
 import copy
 import gc
+import hashlib
+import json
 import weakref
 from collections.abc import Callable
 from dataclasses import replace
@@ -46,6 +48,9 @@ from vllm.multimodal.inputs import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
+from vllm.v1.core.cache_checkpoint_hooks import (
+    configure as configure_checkpoint_publisher,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -77,6 +82,57 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_verified_prefix_cache_hit_publishes_checkpoint(monkeypatch):
+    """A real aligned local cache hit publishes the verified token prefix."""
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT", "1")
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT_PAGES", "8")
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size=4, num_blocks=16),
+        max_model_len=64,
+        hash_block_size=4,
+        enable_caching=True,
+    )
+    publisher = configure_checkpoint_publisher(
+        manager.coordinator,
+        rank=0,
+        namespace="prefix-cache-regression",
+        block_size=4,
+        boot_id="00000000-0000-4000-8000-000000000001",
+    )
+    publisher.snapshot_and_resume()
+
+    tokens = list(range(12))
+    producer = make_request("producer", tokens, 4, sha256)
+    assert manager.allocate_slots(producer, len(tokens)) is not None
+    manager.cache_blocks(producer, len(tokens))
+    manager.free(producer)
+
+    consumer = make_request("consumer", tokens, 4, sha256)
+    _, computed_tokens, _ = manager.get_computed_blocks(consumer)
+
+    assert computed_tokens == 8
+    events = publisher.drain()
+    assert len(events) == 1
+    assert events[0].kind == "Stored"
+    assert events[0].checkpoint is not None
+    assert events[0].checkpoint.length == computed_tokens
+    namespace = hashlib.sha256(
+        json.dumps(
+            "prefix-cache-regression",
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    ).digest()
+    expected = namespace
+    for start in range(0, computed_tokens, 4):
+        block = b"".join(
+            token.to_bytes(4, "little") for token in tokens[start : start + 4]
+        )
+        expected = hashlib.sha256(expected + block).digest()
+    assert events[0].checkpoint.digest == expected
 
 
 @pytest.fixture(autouse=True)
