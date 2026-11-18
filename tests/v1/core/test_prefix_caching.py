@@ -134,6 +134,14 @@ def test_verified_prefix_cache_hit_publishes_checkpoint(monkeypatch):
         expected = hashlib.sha256(expected + block).digest()
     assert events[0].checkpoint.digest == expected
 
+    assert manager.reset_prefix_cache()
+    reset_events = publisher.drain()
+    assert [event.kind for event in reset_events] == ["Removed", "Cleared"]
+    assert [event.seq for event in reset_events] == [
+        events[0].seq + 1,
+        events[0].seq + 2,
+    ]
+
 
 @pytest.fixture(autouse=True)
 def _auto_init_hash_fn(request):
