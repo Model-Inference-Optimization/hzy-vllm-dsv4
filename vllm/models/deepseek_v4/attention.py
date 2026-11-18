@@ -29,6 +29,7 @@ from vllm.models.deepseek_v4.common.ops import (
     fused_indexer_q_rope_quant,
 )
 from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
+from vllm.v1.worker.workspace import ar_attn_serialized
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import (
@@ -467,6 +468,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     _COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS_KERNEL.register_warmup()
                     _BUILD_FLASHINFER_MIXED_SPARSE_INDICES_KERNEL.register_warmup()
 
+    @ar_attn_serialized
     def forward(
         self,
         positions: torch.Tensor,
@@ -495,6 +497,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             positions,
             attn_out,
         )
+        from vllm.v1.worker.workspace import recovery_attention_workspace_done
+
+        recovery_attention_workspace_done()
         if isinstance(attn_out, torch.Tensor):
             attn_out = attn_out[:, : self.n_local_heads, :]
         return self._o_proj(attn_out, positions)

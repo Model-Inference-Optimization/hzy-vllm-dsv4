@@ -71,22 +71,27 @@ def _select_mla_decode_backend(num_heads: int) -> str | None:
 FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
 FLASHINFER_MLA_LSE_WORKSPACE_BUFFER_SIZE = 256 * 1024 * 1024
 
-_fi_workspace: torch.Tensor | None = None
+_fi_workspaces: dict[int, torch.Tensor] = {}
 
 
 def _get_workspace_buffer(return_lse: bool) -> torch.Tensor:
-    global _fi_workspace
+    # A1：同 sparse 版，按 workspace lane 分块（dual 关闭时恒 lane 0 ⇒
+    # 与 stock 等价）。
+    from vllm.v1.worker.workspace import ar_attn_serial_enabled, current_workspace_lane
 
+    lane = 0 if ar_attn_serial_enabled() else current_workspace_lane()
     buffer_size = (
         FLASHINFER_MLA_LSE_WORKSPACE_BUFFER_SIZE
         if return_lse
         else FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE
     )
-    if _fi_workspace is None or _fi_workspace.numel() < buffer_size:
+    workspace = _fi_workspaces.get(lane)
+    if workspace is None or workspace.numel() < buffer_size:
         # FlashInfer's CuteDSL MLA-decode tactic requires an int8 workspace;
         # the trtllm-gen path views it as uint8, so int8 is safe for all backends.
-        _fi_workspace = torch.zeros(buffer_size, dtype=torch.int8, device="cuda")
-    return _fi_workspace
+        workspace = torch.zeros(buffer_size, dtype=torch.int8, device="cuda")
+        _fi_workspaces[lane] = workspace
+    return workspace
 
 
 _fi_multi_ctas_kv_counter: torch.Tensor | None = None

@@ -20,7 +20,7 @@ import functools
 import gc
 import time
 from collections.abc import Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -124,6 +124,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
+from vllm.v1.worker.gpu.dp4_r6 import record_completed_split, record_step
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
@@ -198,9 +199,18 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
 )
-from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+from vllm.v1.worker.workspace import (
+    ar_debug_enabled,
+    ar_lane_count,
+    lock_workspace,
+    use_workspace_lane,
+)
 
 logger = init_logger(__name__)
+
+# A1（2026-11-01）：降级计数，用来区分“启动期正常降级”与“
+# 真实请求期异常降级”。
+_A1_DEGRADE_COUNTS = {"startup": 0, "request": 0}
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -1903,11 +1913,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not dummy_run
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+
+        _dp4_r6_requested_split = batch_desc.num_ubatches > 1
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2005,6 +2019,60 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_metadata = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
+        # A1 第四刀：**消费端兜底**。`self.ubatch_runner` 在
+        # `initialize_kv_cache()` 里才构建
+        # （`gpu/model_runner.py:712`），而内存 profiling 的 dummy run
+        # 发生在它**之前**
+        # ⇒ 那时 `num_ubatches > 1` 但 runner 还是 None，直接撞下面的
+        # assert。
+        # 这里只在"runner 未就绪"时降级为单批；**有 runner
+        # 就必须真跑**，不做无条件降级。
+        if batch_desc.num_ubatches > 1 and (
+            # A1 a10（2026-11-01）：warmup / dummy run 恒单批。
+            # 双 lane 在 warmup 阶段会用未就绪的 lane 状态启动
+            # kernel，实测会把 GPU 侧挂住，
+            # 之后每次 cubin 加载（triton
+            # _init_handles）都在等这个已损坏的上下文里空转。
+            # dual 只在真实请求期生效，warmup 全程走单批。
+            dummy_run
+            or self.ubatch_runner is None
+            or block_tables is None
+            or slot_mappings is None
+        ):
+            # 三种情形都必须退回单批：runner 未就绪（profile/dummy
+            # run），
+            # 或这条 warmup 路径根本不构建 attn 元数据（flashinfer
+            # autotune 的 dummy run）。
+            # 真实请求期这三个对象必然存在，故本降级不会掩盖
+            # 真实的 dual 失败。
+            _why = (
+                "warmup"
+                if dummy_run
+                else (
+                    "runner_none"
+                    if self.ubatch_runner is None
+                    else (
+                        "no_block_tables"
+                        if block_tables is None
+                        else "no_slot_mappings"
+                    )
+                )
+            )
+            _phase = "startup" if dummy_run else "request"
+            _A1_DEGRADE_COUNTS[_phase] += 1
+            logger.warning_once(
+                "[A1 DEGRADE] reason=%s num_tokens=%d cg_mode=%s",
+                _why,
+                batch_desc.num_tokens,
+                batch_desc.cg_mode,
+            )
+            logger.info(
+                "[A1 DEGRADE-SUM] startup=%d request=%d (last reason=%s)",
+                _A1_DEGRADE_COUNTS["startup"],
+                _A1_DEGRADE_COUNTS["request"],
+                _why,
+            )
+            batch_desc = replace(batch_desc, num_ubatches=1)
         if batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
             assert block_tables is not None and slot_mappings is not None
@@ -2015,6 +2083,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc,
                 dp_sync_state,
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                num_tokens_across_dp=(
+                    dp_sync_state.num_tokens_across_dp
+                    if dp_sync_state is not None
+                    else None
+                ),
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
@@ -2110,6 +2183,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
+        record_step(
+            self.dp_rank,
+            int(num_toks),
+            int(input_batch.num_tokens_after_padding),
+            _dp4_r6_requested_split,
+            ubatch_state is not None,
+            dummy=dummy_run,
+        )
+
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
@@ -2146,24 +2228,74 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
+
+                # A1（自研双 lane）：让相邻两次 forward 落在 workspace
+                # 的不同 slot 上。
+                # **本刀只做顺序执行**（不开第二条流），目的仅
+                # 两件事：
+                # ① 证明两条 lane 的 scratch 指针确实不同；②
+                # 证明换 lane 不影响数值。
+                # ⚠ lane 的选择用"**只在被钩住的分支里自增**的计
+                # 数器"，不是"每次 forward 都自增"：
+                # 本函数是三分支（FULL / PIECEWISE / eager），我们的
+                # prefill 只走后两条；
+                # 若 decode 走 FULL 不进 here，全局自增会让"以为在
+                # lane 1、实际还在 lane 0"脱节。
+                # 只在钩住的分支里推进 ⇒ 计数器与实际发生的
+                # lane 切换始终一致。
+                def _ar_lane_ctx():
+                    lanes = ar_lane_count()
+                    if lanes <= 1:
+                        return nullcontext()
+                    n = getattr(self, "_ar_lane_hooked_calls", 0)
+                    self._ar_lane_hooked_calls = n + 1
+                    lane = n % lanes
+                    if ar_debug_enabled() and n < 4:
+                        logger.info(
+                            "[A1 FORWARD] hooked_call=%d lane=%d cg=%s",
+                            n,
+                            lane,
+                            batch_desc.cg_mode,
+                        )
+                    return use_workspace_lane(lane)
+
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
                     model_output = self.ubatch_runner.run(
                         self.model, model_inputs, ubatch_state
                     )
+                    if not dummy_run:
+                        record_completed_split(self.dp_rank, int(num_toks))
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
                     assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
-                    )
+                    with _ar_lane_ctx():
+                        model_output = self.cudagraph_manager.run_pw_graph(
+                            self.model, model_inputs
+                        )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    with _ar_lane_ctx():
+                        model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+
+        from vllm.model_executor.layers.fused_moe._v4flash_moe_tile_policy import (
+            record_runtime_step,
+        )
+
+        record_runtime_step(
+            self.dp_rank,
+            int(num_toks),
+            int(input_batch.num_tokens_after_padding),
+            dp_sync_state.num_tokens_across_dp if dp_sync_state else None,
+            batch_desc.cg_mode,
+            batch_desc.num_ubatches,
+            dummy_run,
+            ubatch_state is not None,
+        )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

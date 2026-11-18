@@ -336,7 +336,7 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
 
 
 # Global workspace buffer (lazily initialized)
-_fi_sparse_workspace: torch.Tensor | None = None
+_fi_sparse_workspaces: dict[int, torch.Tensor] = {}
 
 # trtllm-gen carves a softmax-stats slab from the workspace whenever LSE is
 # requested (FlashInfer csrc/trtllm_fmha_kernel_launcher.cu, unchanged from
@@ -421,21 +421,32 @@ def _required_workspace_bytes(
 def _get_workspace_buffer(
     device: torch.device, min_bytes: int | None = None
 ) -> torch.Tensor:
-    global _fi_sparse_workspace
+    # A1：原来是**进程级全局**的单份 workspace。两条 lane 并发跑
+    # MLA 会写同一块
+    # scratch ⇒ 不崩但静默算错（与 b12x 共享 scratch
+    # 同型）。这里按 workspace lane 分块：
+    # lane 0 就是原来那一份；dual 关闭时 current_workspace_lane() 恒 0
+    # ⇒ 行为与 stock 等价。
+    # 串行退路下 attention 不并发 ⇒ 共用一块即可（省 394 MiB/lane）
+    from vllm.v1.worker.workspace import ar_attn_serial_enabled, current_workspace_lane
+
+    lane = 0 if ar_attn_serial_enabled() else current_workspace_lane()
     required = (
         min_bytes
         if min_bytes is not None
         else envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
     )
-    if _fi_sparse_workspace is None or _fi_sparse_workspace.numel() < required:
+    workspace = _fi_sparse_workspaces.get(lane)
+    if workspace is None or workspace.numel() < required:
         # FlashInfer's CuteDSL MLA-decode tactic requires an int8 workspace;
         # the trtllm-gen path views it as uint8, so int8 is safe for all backends.
-        _fi_sparse_workspace = torch.zeros(
+        workspace = torch.zeros(
             required,
             dtype=torch.int8,
             device=device,
         )
-    return _fi_sparse_workspace
+        _fi_sparse_workspaces[lane] = workspace
+    return workspace
 
 
 class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):

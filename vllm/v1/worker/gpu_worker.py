@@ -125,7 +125,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import ar_lane_count, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
@@ -143,9 +143,15 @@ def _min_across_ranks(value: int) -> int:
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
     spec_config = vllm_config.speculative_config
-    return (
+    upstream = (
         2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
+    # A1（自研双 lane）：V4FLASH_AR_LANES=2 时把 workspace lane 维提到 2，
+    # 让目标模型的相邻两次 forward 落在不同 lane 上（b12x 的
+    # workspace2 由此物理隔离）。
+    # 未设该环境变量时 ar_lane_count() 返回 1，本函数行为与 stock
+    # 完全一致。
+    return max(upstream, ar_lane_count())
 
 
 def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int | None:

@@ -14,6 +14,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.v1.core import cache_checkpoint_hooks, kv_soft_checkpoint
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -171,6 +172,7 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        kv_soft_checkpoint.install(self)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -606,6 +608,8 @@ class BlockPool:
         self,
         block: KVCacheBlock,
     ) -> list[BlockHashWithGroupId]:
+        if state := getattr(self, "_soft_checkpoint", None):
+            state.invalidate(block)
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []
@@ -877,6 +881,8 @@ class BlockPool:
             )
             return False
 
+        if state := getattr(self, "_soft_checkpoint", None):
+            state.clear()
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
@@ -898,6 +904,7 @@ class BlockPool:
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())
 
+        cache_checkpoint_hooks.cleared(self)
         return True
 
     def get_num_free_blocks(self) -> int:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -16,7 +17,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.gpu.dp4_r6 import dp4_r6_thresholds
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+from vllm.v1.worker.workspace import ar_dual_enabled
 
 
 @dataclass(frozen=True)
@@ -132,12 +135,46 @@ def sync_cudagraph_and_dp_padding(
         uniform_decode_across_dp = uniform_decode and torch.all(
             uniform_token_counts_across_dp == (uniform_token_count or 0)
         )
-        if check_ubatch_thresholds(
+        # Each rank uses its own rows; all ranks choose this branch from
+        # the same CPU handshake. Keep equal-sized batches on the existing path.
+        if (
+            os.environ.get("V4FLASH_DP4_R6_ENABLE", "0") == "1"
+            and ar_dual_enabled()
+            and int(num_tokens_across_dp.min()) > 0
+            and not bool(torch.all(num_tokens_across_dp == num_tokens_across_dp[0]))
+            and dp4_r6_thresholds(
+                parallel_config,
+                int(num_tokens_across_dp.max()),
+                uniform_decode=uniform_decode_across_dp,
+                fallback=check_ubatch_thresholds,
+            )
+        ):
+            num_ubatches = get_num_ubatches(parallel_config)
+            assert num_ubatches == 2
+            # Both slices need an aligned, non-empty storage region. Short
+            # decode ranks pad only to 256, never to the longest prefill rank.
+            local_counts = num_tokens_across_dp.clamp_min(256)
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=int(local_counts[dp_rank]),
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=num_ubatches,
+            ), DPSyncState(
+                num_tokens_across_dp=local_counts,
+                uniform_token_count=synced_uniform_token_count,
+                max_query_len=synced_max_query_len,
+                eager=True,
+                num_reqs=int(num_reqs_across_dp.max()),
+                skip_drafts=skip_drafts,
+            )
+        if dp4_r6_thresholds(
             parallel_config,
             # Thresholds only grow with the token count, so holding the smallest
             # rank to them holds every rank to them.
             int(num_tokens_across_dp.min()),
             uniform_decode=uniform_decode_across_dp,
+            fallback=check_ubatch_thresholds,
         ):
             # Expert all-to-all requires every rank to split and pad equally.
             # Empty microbatches run as dummy batches.
@@ -315,6 +352,47 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
+        # A1 第二刀（TP-only 双 chunk）：DP=1
+        # 时上游在这里早退，`batch_desc.num_ubatches`
+        # 恒为 1 ⇒ 即便 UBatchRunner 已建出来，V2
+        # 消费端（gpu/model_runner.py 的
+        # `if batch_desc.num_ubatches > 1`）也永远不会调用它（"建出来
+        # ≠ 跑起来"）。
+        # dual 打开时在此重新派发一个 num_ubatches=2 的 descriptor。
+        # A1：**只在 prefill 切分**。decode 的 token 数远小于该阈值
+        # ⇒ 走单批，
+        # 保留原有 FULL CUDA graph（捕获时是
+        # num_ubatches=1，切了反而匹配不到图而退化成 eager）。
+        _dual_min_tokens = int(os.environ.get("V4FLASH_AR_DUAL_MIN_TOKENS", "4096"))
+        if ar_dual_enabled() and num_tokens >= _dual_min_tokens:
+            num_ubatches = 2
+            ubatch_desc = None
+            # 守卫 1：profile run 时 cudagraph_manager 为 None（此时
+            # need_eager 必为 True）
+            if not (need_eager or reuse_eager) and cudagraph_manager is not None:
+                ubatch_desc = cudagraph_manager.dispatch(
+                    num_reqs,
+                    num_tokens,
+                    dp_sync_state.uniform_token_count
+                    if dp_sync_state
+                    else uniform_token_count,
+                    num_active_loras=num_active_loras,
+                    max_query_len=max_query_len,
+                    num_ubatches=num_ubatches,
+                )
+                # 守卫 2：第二个 chunk 会为空（2*num_tokens < 图的 token
+                # 数）⇒ 退回单批
+                if 2 * num_tokens < ubatch_desc.num_tokens:
+                    ubatch_desc = None
+            if ubatch_desc is None:
+                ubatch_desc = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
+            return ubatch_desc, None
         return batch_desc, None
 
     if dp_sync_state is not None:

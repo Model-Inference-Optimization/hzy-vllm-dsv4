@@ -802,6 +802,8 @@ class MoERunner(MoERunnerInterface):
 
         if shared_output is not None:
             result = shared_output + fused_output
+            assert self._shared_experts is not None
+            self._shared_experts.output_consumed(shared_output)
         else:
             result = fused_output
 

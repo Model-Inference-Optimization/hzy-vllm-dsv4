@@ -51,7 +51,9 @@ _B12X_MOE_MODES: dict[
 def _require_b12x_fused_moe() -> Any:
     fused_moe = get_b12x_fused_moe()
     assert fused_moe is not None
-    return fused_moe
+    from ._v4flash_moe_tile_policy import install
+
+    return install(fused_moe)
 
 
 def _b12x_activation_name(activation: MoEActivation) -> str:

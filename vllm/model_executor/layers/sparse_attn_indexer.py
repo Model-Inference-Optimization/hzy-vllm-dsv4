@@ -616,7 +616,21 @@ def sparse_attn_indexer(
                 total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
             )
             profile_specs.extend(gather_spec * 2)
-        current_workspace_manager().get_simultaneous(*profile_specs)
+        workspace_manager = current_workspace_manager()
+        from vllm.v1.worker.workspace import (
+            ar_dual_enabled,
+            ar_lane_count,
+            use_workspace_lane,
+        )
+
+        if ar_dual_enabled():
+            # Recovery target forwards can use every lane after capture. Reserve
+            # the same worst-case indexer buffers before profiling is finalized.
+            for lane in range(ar_lane_count()):
+                with use_workspace_lane(lane):
+                    workspace_manager.get_simultaneous(*profile_specs)
+        else:
+            workspace_manager.get_simultaneous(*profile_specs)
         if fused_mqa_topk:
             # Allocate the largest fused_mqa_topk workspaces so they are
             # accounted for (freed again, they overlap the dense logits below).

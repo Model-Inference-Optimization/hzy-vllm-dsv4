@@ -1,3 +1,5 @@
+import os
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
@@ -942,6 +944,38 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
     )
 
 
+def _sm120_native_full_decode_layout(
+    decode_lens_cpu: torch.Tensor,
+    seq_lens_cpu_upper_bound: torch.Tensor | None,
+    num_decode_tokens: int,
+    max_decode_len: int,
+) -> bool:
+    """Only full n4 rows and trailing complete null rows use native layout."""
+    lengths = decode_lens_cpu.tolist()
+    if (
+        max_decode_len != 4
+        or not lengths
+        or num_decode_tokens != len(lengths) * max_decode_len
+    ):
+        return False
+    first_null = next(
+        (i for i, value in enumerate(lengths) if value == 0), len(lengths)
+    )
+    if (
+        first_null == 0
+        or any(value != 4 for value in lengths[:first_null])
+        or any(value != 0 for value in lengths[first_null:])
+    ):
+        return False
+    if first_null < len(lengths):
+        if seq_lens_cpu_upper_bound is None:
+            raise ValueError("Native graph null padding needs CPU seq_lens bounds")
+        bounds = seq_lens_cpu_upper_bound[first_null : len(lengths)].tolist()
+        if len(bounds) != len(lengths) - first_null or any(bounds):
+            raise ValueError("Native graph null requests need zero seq_lens")
+    return True
+
+
 def _supports_native_decode(next_n: int) -> bool:
     """Whether decode can pass `next_n` Q rows per request to the kernel
     instead of flattening to one single-token row per query, which re-reads
@@ -952,6 +986,12 @@ def _supports_native_decode(next_n: int) -> bool:
     if current_platform.is_device_capability_family(100):
         return True
     if current_platform.is_device_capability_family(90):
+        return native_next_n_supported(next_n)
+    if (
+        current_platform.is_device_capability_family(120)
+        and os.environ.get("V4FLASH_INDEXER_SM120_NATIVE_NEXT_N") == "1"
+        and next_n == 4
+    ):
         return native_next_n_supported(next_n)
     return next_n in (1, 2)
 
@@ -1724,10 +1764,26 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             step_next_n_ok = max_decode_len <= 1 or _supports_native_decode(
                 max_decode_len
             )
+            sm120_native_full_decode_layout = (
+                not (self.use_flattening or self.supports_varlen)
+                and current_platform.is_device_capability_family(120)
+                and next_n == 4
+                and _sm120_native_full_decode_layout(
+                    decode_lens_cpu,
+                    common_attn_metadata.seq_lens_cpu_upper_bound,
+                    num_decode_tokens,
+                    max_decode_len,
+                )
+            )
             use_native = (
                 not (self.use_flattening or self.supports_varlen)
                 and max_decode_len <= next_n
                 and step_next_n_ok
+                and (
+                    not current_platform.is_device_capability_family(120)
+                    or next_n <= 2
+                    or sm120_native_full_decode_layout
+                )
             )
 
             if not self.supports_varlen:
@@ -1798,6 +1854,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         max_decode_len=max_decode_len,
                     )
                 )
+
+            # FULL graphs retain complete native rows for trailing null requests.
+            if use_native and sm120_native_full_decode_layout:
+                requires_padding = False
 
             # Flattening always returns a buffer view, including single-token
             # batches. Keep its address stable across varlen graph replays.

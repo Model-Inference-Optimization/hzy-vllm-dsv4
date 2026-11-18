@@ -133,6 +133,13 @@ def is_last_ubatch_empty(
 
 def get_num_ubatches(parallel_config: ParallelConfig) -> int:
     """How many microbatches a step is split into; 1 when microbatching is off."""
+    # A1：dual 打开时固定 2 个 microbatch（**不设 enable_dbo**，避免
+    # DBO 语义与 MoE 断言）。
+    # 关 dual 时行为与 stock 完全一致。
+    from vllm.v1.worker.workspace import ar_dual_enabled
+
+    if ar_dual_enabled():
+        return 2
     return parallel_config.num_ubatches if parallel_config.use_ubatching else 1
 
 

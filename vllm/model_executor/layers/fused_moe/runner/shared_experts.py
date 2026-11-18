@@ -53,6 +53,7 @@ class SharedExperts(torch.nn.Module):
         # index is always 0 and the second output list element is ignored.
         self.enable_dbo = enable_dbo
         self._output: list[torch.Tensor | None] = [None, None]
+        self._output_is_async = [False, False]
         self._layer = layer
         self._moe_config = moe_config
 
@@ -153,6 +154,7 @@ class SharedExperts(torch.nn.Module):
         assert self._stream is not None
         idx = self._output_idx
         assert self._output[idx] is None
+        self._output_is_async[idx] = True
         self._input_ready_event[idx].record(current_stream())
         with torch.cuda.stream(self._stream):
             self._input_ready_event[idx].wait(self._stream)
@@ -167,14 +169,45 @@ class SharedExperts(torch.nn.Module):
 
     @property
     def _output_idx(self) -> int:
-        return dbo_current_ubatch_id() if self.enable_dbo else 0
+        if self.enable_dbo:
+            return dbo_current_ubatch_id()
+        # A1（2026-11-01）：dual-chunk 模式下两条 chunk
+        # 在两条流上并发执行，
+        # 必须各用各的输出槽（self._output 本来就是 [None, None]
+        # 两个槽）。
+        # 否则 lane0 消费后把槽置 None，lane1 再来取就会命中
+        # `_output[...] is not None` 断言。
+        # 这里用 lane 索引而不是加锁：加锁会把 MoE
+        # 串行化，等于放弃重叠收益。
+        from vllm.v1.worker.workspace import current_workspace_lane
+
+        return current_workspace_lane() % len(self._output)
 
     @property
     def output(self) -> torch.Tensor:
         assert self._output[self._output_idx] is not None
-        output = self._output[self._output_idx]
-        self._output[self._output_idx] = None
+        idx = self._output_idx
+        output = self._output[idx]
+        self._output[idx] = None
         return output
+
+    def output_consumed(self, output: torch.Tensor) -> None:
+        idx = self._output_idx
+        if self._stream is None or not self._output_is_async[idx]:
+            return
+        self._output_is_async[idx] = False
+        # Return the allocation to its owning stream only after the add
+        # has consumed it. Future aux-stream reuse is then ordered by
+        # this wait, without allocator record_stream or retained blocks.
+        consumer_done = torch.cuda.Event()
+        consumer_done.record(current_stream())
+        self._stream.wait_event(consumer_done)
+        if torch.cuda.is_current_stream_capturing():
+            # Rejoin the side stream within this capture, never carry
+            # an event across independent graph captures.
+            returned = torch.cuda.Event()
+            returned.record(self._stream)
+            current_stream().wait_event(returned)
 
     def forward(
         self,

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core import kv_soft_checkpoint
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -15,8 +17,10 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
     get_manager_for_kv_cache_spec,
 )
 from vllm.v1.kv_cache_interface import (
@@ -292,6 +296,9 @@ class KVCacheCoordinator(ABC):
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
 
+        kv_soft_checkpoint.admitted(
+            self, request_id, num_local_computed_tokens, num_external_computed_tokens
+        )
         # Two-phase allocation (issue #33775): first touch every group's local
         # cache-hit blocks, then allocate external blocks for every group. This
         # ensures an earlier group's external `get_new_blocks` cannot evict a
@@ -370,6 +377,36 @@ class KVCacheCoordinator(ABC):
             self.scheduler_block_size,
             use_eagle=bool(self.drop_eagle_group_ids),
         )
+        if os.environ.get("V4FLASH_KV_SHARED_REPLAY") == "1":
+            # This candidate supports regular local full/SWA managers only.
+            # A mask cannot materialize a Mamba snapshot or a connector load.
+            if self.enable_partial_hash_hits or any(
+                type(manager) not in (FullAttentionManager, SlidingWindowManager)
+                or manager.dcp_world_size != 1
+                or manager.pcp_world_size != 1
+                for manager in self.single_type_managers
+            ):
+                raise RuntimeError(
+                    "Shared replay candidate requires local full/SWA, "
+                    "no partial hits or CP"
+                )
+            junction = request.shared_prefix_boundary
+            if not 0 <= junction <= request.num_tokens:
+                raise ValueError("Invalid shared prefix junction")
+            if junction:
+                # Use the global EAGLE decision, exactly as for prompt replay:
+                # non-EAGLE groups must retain state at the SAME restart points.
+                boundaries = tuple(
+                    sorted(
+                        set(boundaries).union(
+                            replay_boundaries(
+                                junction,
+                                self.scheduler_block_size,
+                                use_eagle=bool(self.eagle_group_ids),
+                            )
+                        )
+                    )
+                )
         for group_id, manager in enumerate(self.single_type_managers):
             if not manager.enable_caching:
                 continue
@@ -379,6 +416,10 @@ class KVCacheCoordinator(ABC):
                 retention_interval=self.retention_interval,
                 replay_boundaries=boundaries,
             )
+
+        kv_soft_checkpoint.prefill_cached(
+            self, request, num_computed_tokens, boundaries
+        )
 
     def emit_cached_block_events(
         self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
@@ -410,6 +451,7 @@ class KVCacheCoordinator(ABC):
         """
         for manager in self.single_type_managers:
             manager.free(request_id)
+        kv_soft_checkpoint.finished(self, request_id, "request_free")
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
@@ -425,6 +467,7 @@ class KVCacheCoordinator(ABC):
             The request's blocks in allocation order.
 
         """
+        kv_soft_checkpoint.finished(self, request_id, "request_pop")
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             blocks.extend(manager.pop_blocks_for_free(request_id))
@@ -938,7 +981,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         cache_hit_blocks = tuple(
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
         )
-        return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+        result = cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+        kv_soft_checkpoint.register_result(self, block_hashes, result)
+        return result
 
     def find_longest_cache_hit_per_group(
         self,

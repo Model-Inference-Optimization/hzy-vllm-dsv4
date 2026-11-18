@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import os
 import queue
 import sys
 import uuid
@@ -1905,6 +1906,14 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             for req_id in outputs.finished_requests:
                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
                     self.engine_inflight[engine] -= 1
+
+        if os.environ.get("DSV4_CHECKPOINT_SHARED_CONFIG"):
+            try:
+                from common.cache_checkpoint_live import notify_engine_outputs
+
+                notify_engine_outputs(outputs)
+            except Exception:
+                logger.exception("Central content routing terminal receipt failed")
 
     @staticmethod
     async def eep_process_engine_core_notification(

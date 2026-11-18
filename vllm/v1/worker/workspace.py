@@ -3,6 +3,7 @@
 
 import inspect
 import os
+import threading
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -36,6 +37,97 @@ _VIEW_ALIGNMENT = 256
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
 _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
+
+
+def ar_lane_count() -> int:
+    """自研双 lane（A1）开关。
+
+    ``V4FLASH_AR_LANES=N``（N>=2）时启用，未设/非法一律返回 1。
+    返回 1 表示 stock 行为：不额外分配 lane、不包装 forward、不打印调试信息。
+    """
+    raw = os.environ.get("V4FLASH_AR_LANES", "")
+    dual = os.environ.get("V4FLASH_AR_DUAL", "0") == "1"
+    if not raw:
+        return 2 if dual else 1
+    try:
+        value = int(raw)
+    except ValueError:
+        return 2 if dual else 1
+    if dual:
+        value = max(value, 2)
+    return value if value > 1 else 1
+
+
+def ar_dual_enabled() -> bool:
+    """A1 第二刀开关：``V4FLASH_AR_DUAL=1`` 时允许 TP-only（DP=1）双 chunk 并发。"""
+    return os.environ.get("V4FLASH_AR_DUAL", "0") == "1"
+
+
+# A5b 退路：attention 阶段在两 lane 之间串行（MoE / all-reduce
+# 仍并行）。
+# 为什么要有它：FlashInfer 的 MLA workspace 在 1.5.x
+# 里是模块级全局，双流并发写同一块 scratch
+# 会**静默算错**。串行后共用一块是安全的，还能省下 a5 的 394
+# MiB/lane。
+_AR_ATTN_LOCK = threading.Lock()
+_RECOVERY_ATTN_DONE = None
+
+
+def ar_attn_serial_enabled() -> bool:
+    """``V4FLASH_AR_ATTN_SERIAL=1`` 时启用"attention 串行"退路（默认关）。"""
+    return os.environ.get("V4FLASH_AR_ATTN_SERIAL", "0") == "1"
+
+
+def ar_attn_serialized(fn):
+    """把 attention 的前向包进 lane 级互斥（只包 attention 这一小段）。"""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not ar_attn_serial_enabled():
+            return fn(*args, **kwargs)
+        with _AR_ATTN_LOCK:
+            from vllm.forward_context import get_forward_context
+
+            if not get_forward_context().additional_kwargs.get(
+                "recovery_overlap", False
+            ):
+                return fn(*args, **kwargs)
+            # One CPU launch thread; event ordering also protects shared MLA
+            # workspace and earlier-chunk KV/compressor state on the device.
+            global _RECOVERY_ATTN_DONE
+            stream = torch.cuda.current_stream()
+            if _RECOVERY_ATTN_DONE is not None:
+                stream.wait_event(_RECOVERY_ATTN_DONE)
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def recovery_attention_workspace_done():
+    """Publish completion of shared MLA workspace/KV use, before o_proj."""
+    from vllm.forward_context import get_forward_context
+
+    if not get_forward_context().additional_kwargs.get("recovery_overlap", False):
+        return
+    global _RECOVERY_ATTN_DONE
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream())
+    _RECOVERY_ATTN_DONE = event
+
+
+def current_workspace_lane() -> int:
+    """当前执行上下文所在的 workspace lane（未用 ``use_workspace_lane`` 时恒 0）。
+
+    给"进程级全局 scratch"（如 FlashInfer 的 MLA workspace）做按 lane 隔离用。
+    dual 关闭时恒返回 0 ⇒ 与原实现的单份缓存逐字节等价。
+    """
+    return _workspace_lane.get()
+
+
+def ar_debug_enabled() -> bool:
+    """``V4FLASH_AR_DEBUG=1`` 时打印 A1 的调试串（每个被改文件各一条唯一串）。"""
+    return os.environ.get("V4FLASH_AR_DEBUG", "0") == "1"
 
 
 @contextmanager
@@ -137,6 +229,37 @@ class WorkspaceManager:
                 f"{self._num_lanes} lane(s)."
             )
         return dbo_current_ubatch_id() * self._num_lanes + lane
+
+    def ar_snapshot(self) -> list[dict]:
+        """每个 owner 的 workspace 归属快照。
+
+        包含 lane、scratch 字节数、persistent key 与字节数。
+
+        用于 A1 第二刀的"两 lane 对称"断言：**不等时要把差异打进日志**，
+        而不是只抛一个 assert（否则只知道不对称、不知道哪一侧多了什么）。
+        """
+        snapshot = []
+        for owner in range(self._num_ubatches * self._num_lanes):
+            scratch = self._current_workspaces[owner]
+            resources = self._persistent_resources[owner]
+            key_bytes = 0
+            for value in resources.values():
+                numel = getattr(value, "numel", None)
+                itemsize = getattr(value, "element_size", None)
+                if callable(numel) and callable(itemsize):
+                    key_bytes += int(numel()) * int(itemsize())
+            snapshot.append(
+                {
+                    "owner": owner,
+                    "ubatch": owner // self._num_lanes,
+                    "lane": owner % self._num_lanes,
+                    "scratch_bytes": int(scratch.numel()) if scratch is not None else 0,
+                    "key_count": len(resources),
+                    "key_bytes": key_bytes,
+                    "keys": sorted(str(k) for k in resources),
+                }
+            )
+        return snapshot
 
     def get_persistent_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
         """Return the resource cached for ``key`` in the current ubatch and lane.
@@ -262,6 +385,7 @@ class WorkspaceManager:
         """
         workspace_id = self._get_workspace_id()
         current_workspace = self._current_workspaces[workspace_id]
+        assert current_workspace is not None
         current_size = self._workspace_size_bytes(current_workspace)
 
         if current_size < required_bytes:
@@ -303,13 +427,25 @@ class WorkspaceManager:
             # allocation below. Without this, each resize may leave a
             # dead segment in reserved memory which can cause higher peak
             # memory usage.
-            torch.accelerator.empty_cache()
+            if self._device.type != "cpu":
+                torch.accelerator.empty_cache()
             # In sleep mode, entering the pool also trims outgrown buffers.
             with self._alloc_context():
                 self._current_workspaces[workspace_id] = torch.empty(
                     (required_bytes,), dtype=torch.uint8, device=self._device
                 )
             current_workspace = self._current_workspaces[workspace_id]
+            assert current_workspace is not None
+
+            if ar_debug_enabled():
+                logger.info(
+                    "[A1 LANES] owner=%d (ubatch %d, lane %d) ptr=%d size=%.2f MB",
+                    workspace_id,
+                    workspace_id // self._num_lanes,
+                    workspace_id % self._num_lanes,
+                    current_workspace.data_ptr(),
+                    current_workspace.numel() / _MB,
+                )
 
             if envs.VLLM_DEBUG_WORKSPACE:
                 logger.info(
@@ -321,6 +457,17 @@ class WorkspaceManager:
                     workspace_id // self._num_lanes,
                     workspace_id % self._num_lanes,
                 )
+
+        if ar_debug_enabled():
+            assert current_workspace is not None
+            logger.info(
+                "[A1 LANES] owner=%d (ubatch %d, lane %d) ptr=%d size=%.2f MB (reused)",
+                workspace_id,
+                workspace_id // self._num_lanes,
+                workspace_id % self._num_lanes,
+                current_workspace.data_ptr(),
+                current_workspace.numel() / _MB,
+            )
 
         return current_workspace
 

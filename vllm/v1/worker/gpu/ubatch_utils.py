@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Microbatching (DBO) helpers for the V2 GPU model runner."""
 
+import json
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -34,8 +36,14 @@ from vllm.v1.worker.ubatch_utils import (
     create_sm_control_context,
     maybe_create_ubatch_slices,
 )
-from vllm.v1.worker.ubatching import make_ubatch_contexts
+from vllm.v1.worker.ubatching import (
+    ARLaneContext,
+    UBatchContext,
+    make_ar_lane_contexts,
+    make_ubatch_contexts,
+)
 from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.workspace import ar_debug_enabled, ar_dual_enabled
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -67,7 +75,11 @@ def create_ubatch_slices(
     `uniform_token_count` must be agreed across DP ranks.
     """
     split_point = None
-    if uniform_token_count is not None and uniform_token_count > 1:
+    if ar_dual_enabled():
+        split_point = (
+            int(input_batch.num_tokens_after_padding) // num_ubatches // 128
+        ) * 128
+    elif uniform_token_count is not None and uniform_token_count > 1:
         num_tokens = input_batch.num_tokens_after_padding
         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
         if reqs_per_ubatch > 0:
@@ -300,6 +312,35 @@ def merge_ubatch_outputs(outputs: list[Any]) -> Any:
     return torch.cat(outputs, dim=0)
 
 
+def recovery_output_tensors(value):
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for part in value:
+            yield from recovery_output_tensors(part)
+    else:
+        raise TypeError(f"Unsupported recovery output: {type(value)}")
+
+
+def merge_recovery_outputs(outputs):
+    first = outputs[0]
+    assert all(type(x) is type(first) for x in outputs)
+    if isinstance(first, torch.Tensor):
+        assert all(
+            x.shape[1:] == first.shape[1:]
+            and x.dtype == first.dtype
+            and x.device == first.device
+            for x in outputs
+        )
+        return torch.cat(outputs, dim=0)
+    if isinstance(first, (tuple, list)):
+        assert all(len(x) == len(first) for x in outputs)
+        return type(first)(
+            merge_recovery_outputs([x[i] for x in outputs]) for i in range(len(first))
+        )
+    raise TypeError(f"Unsupported recovery output: {type(first)}")
+
+
 class UBatchRunner:
     """Runs the model on two or more microbatches that overlap each other.
 
@@ -320,7 +361,11 @@ class UBatchRunner:
     ):
         self.vllm_config = vllm_config
         self.parallel_config = vllm_config.parallel_config
-        self.num_ubatches = self.parallel_config.num_ubatches
+        # A1：dual 打开时固定 2 个 chunk（不依赖 enable_dbo /
+        # ubatch_size）。
+        self.num_ubatches = (
+            2 if ar_dual_enabled() else self.parallel_config.num_ubatches
+        )
         self.dcp_size = self.parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -361,6 +406,7 @@ class UBatchRunner:
         batch_desc: "BatchExecutionDescriptor",
         dp_sync_state: "DPSyncState | None" = None,
         for_capture: bool = False,
+        num_tokens_across_dp: torch.Tensor | None = None,
     ) -> UBatchState:
         """Split the batch into the microbatches the step will run on.
 
@@ -420,7 +466,11 @@ class UBatchRunner:
         return UBatchState(
             slices=ubatch_slices,
             forward_contexts=self._make_forward_contexts(
-                ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
+                ubatch_slices,
+                attn_metadata,
+                slot_mappings_by_layer,
+                is_padding,
+                num_tokens_across_dp,
             ),
         )
 
@@ -430,26 +480,52 @@ class UBatchRunner:
         attn_metadata: list[dict[str, Any]],
         slot_mappings_by_layer: list[dict[str, torch.Tensor]],
         is_padding: list[torch.Tensor | None],
+        num_tokens_across_dp: torch.Tensor | None = None,
     ) -> list[ForwardContext]:
         """Build one forward context per microbatch.
 
         The expert all-to-all runs once per microbatch, so each context's DP
-        metadata carries that microbatch's token count. Microbatching pads every
-        DP rank alike, so each rank can assume that count for the others too.
+        metadata carries that microbatch's per-rank token counts. Every rank
+        derives the same vectors from the agreed parent batch lengths.
         """
         dp_size = self.parallel_config.data_parallel_size
         forward_contexts = []
         for i, ubatch_slice in enumerate(ubatch_slices):
             num_tokens = ubatch_slice.num_tokens
-            num_tokens_across_dp = torch.full(
-                (dp_size,), num_tokens, dtype=torch.int32, device="cpu"
-            )
+            if num_tokens_across_dp is None:
+                # CUDA-graph capture uses equal-sized dummy batches.
+                microbatch_counts = torch.full(
+                    (dp_size,), num_tokens, dtype=torch.int32, device="cpu"
+                )
+            else:
+                assert self.num_ubatches == 2
+                if ar_dual_enabled():
+                    first_counts = (
+                        num_tokens_across_dp // self.num_ubatches // 128
+                    ) * 128
+                else:
+                    first_counts = num_tokens_across_dp // self.num_ubatches
+                microbatch_counts = (
+                    first_counts if i == 0 else num_tokens_across_dp - first_counts
+                )
+                assert (
+                    int(microbatch_counts[self.parallel_config.data_parallel_rank])
+                    == num_tokens
+                )
             forward_contexts.append(
                 create_forward_context(
                     attn_metadata[i],
                     self.vllm_config,
-                    dp_metadata=DPMetadata.make(
-                        self.parallel_config, num_tokens, num_tokens_across_dp
+                    # A1（2026-11-01）：DP=1 时不存在跨 DP 协调，而
+                    # DPMetadata.make
+                    # 自身断言 data_parallel_size > 1，因此每片 forward
+                    # context 不携带 DP 元数据。
+                    dp_metadata=(
+                        DPMetadata.make(
+                            self.parallel_config, num_tokens, microbatch_counts
+                        )
+                        if self.parallel_config.data_parallel_size > 1
+                        else None
                     ),
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
                     slot_mapping=slot_mappings_by_layer[i],
@@ -488,14 +564,140 @@ class UBatchRunner:
         assert len(ubatch_slices) == self.num_ubatches
 
         compute_stream = self.capture_stream if for_capture else current_stream()
-        ubatch_contexts = make_ubatch_contexts(
-            num_micro_batches=self.num_ubatches,
-            comm_stream=self.comm_stream,
-            compute_stream=compute_stream,
-            forward_contexts=ubatch_state.forward_contexts,
-            ready_barrier=self.ready_barrier,
-            token_offsets=[s.token_slice.start for s in ubatch_slices],
-        )
+        ubatch_contexts: Sequence[UBatchContext | ARLaneContext]
+        if ar_dual_enabled():
+            # A1：lane 上下文 —— 不注册 _THREAD_ID_TO_CONTEXT（dbo_enabl
+            # ed() 恒 False）、
+            # 不做交接（两 chunk 真并发）、chunk i 固定 lane i（CUDA
+            # graph 要求静态映射）。
+            ubatch_contexts = make_ar_lane_contexts(
+                num_micro_batches=self.num_ubatches,
+                compute_stream=compute_stream,
+                forward_contexts=ubatch_state.forward_contexts,
+                ready_barrier=self.ready_barrier,
+            )
+        else:
+            ubatch_contexts = make_ubatch_contexts(
+                num_micro_batches=self.num_ubatches,
+                comm_stream=self.comm_stream,
+                compute_stream=compute_stream,
+                forward_contexts=ubatch_state.forward_contexts,
+                ready_barrier=self.ready_barrier,
+                token_offsets=[s.token_slice.start for s in ubatch_slices],
+            )
+
+        schedule = os.environ.get("V4FLASH_AR_SCHEDULE", "")
+        if ar_dual_enabled() and schedule in ("interleaved", "overlap"):
+            assert not for_capture, "recovery microbatch execution is eager"
+            from vllm.v1.worker.workspace import use_workspace_lane
+
+            inner = getattr(model, "model", None)
+            assert inner is not None and hasattr(inner, "forward_recovery_generator")
+            assert not inner.use_sequence_parallel
+            overlap = schedule == "overlap"
+            if overlap:
+                if not hasattr(self, "_recovery_streams"):
+                    self._recovery_streams = [
+                        torch.cuda.Stream(device=compute_stream.device)
+                        for _ in ubatch_slices
+                    ]
+                streams = self._recovery_streams
+                for stream in streams:
+                    stream.wait_stream(compute_stream)
+            else:
+                streams = [compute_stream] * len(ubatch_slices)
+            generators = []
+            for ctx, ub_slice in zip(ubatch_state.forward_contexts, ubatch_slices):
+                ctx.additional_kwargs["recovery_overlap"] = overlap
+                ctx.additional_kwargs["recovery_token_offset"] = (
+                    ub_slice.token_slice.start
+                )
+                inputs = slice_model_inputs(model_inputs, ub_slice.token_slice)
+                inputs.setdefault("intermediate_tensors", None)
+                generators.append(inner.forward_recovery_generator(**inputs))
+            completed: dict[int, Any] = {}
+            layers = [0] * len(generators)
+            with torch.inference_mode():
+                while len(completed) < len(generators):
+                    round_layers = []
+                    for lane, gen in enumerate(generators):
+                        if lane in completed:
+                            continue
+                        ctx = ubatch_state.forward_contexts[lane]
+                        with (
+                            override_forward_context(ctx),
+                            use_workspace_lane(lane),
+                            torch.cuda.stream(streams[lane]),
+                        ):
+                            try:
+                                layer_id = next(gen)
+                                layers[lane] += 1
+                                round_layers.append(layer_id)
+                            except StopIteration as result:
+                                tensors = list(recovery_output_tensors(result.value))
+                                assert tensors and all(
+                                    t.shape[0] == ubatch_slices[lane].num_tokens
+                                    for t in tensors
+                                )
+                                completed[lane] = result.value
+                    assert len(set(round_layers)) <= 1, (
+                        "microbatch layer order diverged"
+                    )
+            # Side-stream results are consumed by merge/sampling on the parent.
+            for lane, stream in enumerate(streams):
+                if overlap:
+                    compute_stream.wait_stream(stream)
+                    for tensor in recovery_output_tensors(completed[lane]):
+                        tensor.record_stream(compute_stream)
+            if os.environ.get("V4FLASH_RECOVERY_SYNC", "1") == "1":
+                compute_stream.synchronize()
+                logger.info(
+                    "[RECOVERY GPU DONE] schedule=%s layers=%s tokens=%s",
+                    schedule,
+                    layers,
+                    [s.num_tokens for s in ubatch_slices],
+                )
+
+            def finish_recovery():
+                self._pending_finish = None
+                return merge_recovery_outputs(
+                    [completed[i] for i in range(len(generators))]
+                )
+
+            self._pending_finish = finish_recovery
+            return finish_recovery
+
+        # Recovery diagnostic: original kernels, one caller thread/stream.
+        # No concurrent forward-context writes or collective reordering.
+        if ar_dual_enabled() and os.environ.get("V4FLASH_AR_SCHEDULE") == "serial":
+            assert not for_capture, "serial split diagnostic excludes graph capture"
+            from vllm.v1.worker.workspace import use_workspace_lane
+
+            outputs_serial = []
+            with torch.inference_mode(), torch.cuda.stream(compute_stream):
+                for lane, (ctx, ub_slice) in enumerate(
+                    zip(ubatch_state.forward_contexts, ubatch_slices)
+                ):
+                    logger.info(
+                        "[RECOVERY SERIAL BEGIN] lane=%s slice=%s",
+                        lane,
+                        ub_slice.token_slice,
+                    )
+                    with override_forward_context(ctx), use_workspace_lane(lane):
+                        outputs_serial.append(
+                            model(
+                                **slice_model_inputs(model_inputs, ub_slice.token_slice)
+                            )
+                        )
+                    compute_stream.synchronize()
+                    logger.info("[RECOVERY SERIAL GPU DONE] lane=%s", lane)
+
+            def finish_serial():
+                self._pending_finish = None
+                return merge_ubatch_outputs(outputs_serial)
+
+            self._pending_finish = finish_serial
+            return finish_serial
 
         outputs: dict[int, Any] = {}
         errors: dict[int, BaseException] = {}
@@ -565,6 +767,57 @@ class UBatchRunner:
                 ) from errors[failed]
             return merge_ubatch_outputs([outputs[i] for i in range(self.num_ubatches)])
 
+        if ar_debug_enabled():
+            # 两 lane 的 workspace 必须对称：**测量前**就把两侧的 key
+            # 集合与字节数打成一行 JSON，
+            # 这样万一不等，日志里能直接看出是哪一侧多了什么
+            # （只抛 assert 不够用）。
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            snap = current_workspace_manager().ar_snapshot()
+            informative = [
+                item for item in snap if item["key_count"] or item["scratch_bytes"]
+            ]
+            # 只比 **scratch** 那一路的尺寸是否一致；persistent key
+            # 允许一侧多出小对象
+            # （2026-11-01 实测：A1 交替跑时 lane1 多 4×0.87
+            # MB，形态固定、不随负载增长）。
+            # `V4FLASH_AR_KEYS_STRICT=1` 时要求 key 集合完全相等（用于
+            # a2 双 chunk 对称场景）。
+            strict = os.environ.get("V4FLASH_AR_KEYS_STRICT", "0") == "1"
+            if strict:
+                key_sets = {frozenset(item["keys"]) for item in informative}
+                symmetric = len(key_sets) <= 1
+            else:
+                scratch_sizes = {item["scratch_bytes"] for item in informative}
+                symmetric = len(scratch_sizes) <= 1
+            logger.info(
+                "[A1 KEYS] asymmetric=%s strict=%s %s",
+                (not symmetric),
+                strict,
+                json.dumps(informative, ensure_ascii=False),
+            )
+            if not symmetric:
+                union = set().union(*(set(i["keys"]) for i in informative))
+                diffs = {
+                    str(item["lane"]): sorted(union - set(item["keys"]))
+                    for item in informative
+                }
+                logger.error(
+                    "[A1 KEYS] asymmetric (strict=%s), missing-per-lane=%s",
+                    strict,
+                    diffs,
+                )
+            # A1（2026-11-01）：启动期 warmup 的 dual 执行里，lane1 的
+            # workspace 还是
+            # "惰性未分配"状态（实测 lane0 387.7 MB vs lane1 0.9
+            # MB），这是正常热身态，
+            # 不是不对称缺陷。因此断言默认关闭、但每次仍打印
+            # `[A1 KEYS]` 供人工判定；
+            # 需要严格闸时设 V4FLASH_AR_KEYS_ASSERT=1。
+            if os.environ.get("V4FLASH_AR_KEYS_ASSERT", "0") == "1":
+                assert symmetric, "两 lane 的 workspace key 集合不同 ⇒ 显存/性能不对称"
+
         self._pending_finish = finish
         return finish
 
@@ -594,10 +847,22 @@ def maybe_build_ubatch_runner(
     available with more than one DP rank.
     """
     parallel_config = vllm_config.parallel_config
-    if not parallel_config.use_ubatching or parallel_config.data_parallel_size <= 1:
+    # A1 第二刀：TP-only（DP=1）也允许建 runner。DP
+    # 前置条件在此被显式绕过，
+    # 但**不引入 DBO 语义**：上下文用 ARLaneContext（不注册线程 id
+    # ⇒ dbo_enabled() 恒 False），
+    # scratch 隔离走 workspace lane。
+    dual = ar_dual_enabled()
+    if not dual and (
+        not parallel_config.use_ubatching or parallel_config.data_parallel_size <= 1
+    ):
         return None
 
-    logger.info_once("Dual batch overlap is enabled.")
+    logger.info_once(
+        "A1 dual-chunk (TP-only) is enabled."
+        if dual
+        else "Dual batch overlap is enabled."
+    )
     return UBatchRunner(
         vllm_config, device, model_state, attn_groups, kv_cache_config, max_num_reqs
     )

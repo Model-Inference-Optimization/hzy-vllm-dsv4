@@ -706,7 +706,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
     ) -> None:
         num_decode_tokens = swa_metadata.num_decode_tokens
-        if swa_metadata.num_prefills > 0:
+        # A short rank can have a padding-only second microbatch. Its
+        # retained request has zero query tokens, not an attention job.
+        if num_decode_tokens + swa_metadata.num_prefill_tokens == 0:
+            output.zero_()
+            return
+        if swa_metadata.num_prefills > 0 and swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -715,7 +720,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
-        if swa_metadata.num_decodes > 0:
+        if swa_metadata.num_decodes > 0 and num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
