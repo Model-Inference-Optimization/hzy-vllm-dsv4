@@ -60,10 +60,10 @@ def test_dsv4_workspace_growth_preserves_earlier_graph_replay(monkeypatch) -> No
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             backend.run_flashinfer_sm120_sparse_attention(**kwargs)
-        captured.append((graph, output, expected))
+        captured.append((graph, output, expected, kwargs))
     assert len(retired) == 2
     assert workspaces[device].numel() > retired[-1].numel()
-    for graph, output, expected in captured:
+    for graph, output, expected, _inputs in captured:
         output.fill_(float("nan"))
         graph.replay()
         torch.accelerator.synchronize()
