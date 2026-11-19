@@ -375,7 +375,9 @@ class KVCacheCoordinator(ABC):
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             self.scheduler_block_size,
-            use_eagle=bool(self.drop_eagle_group_ids),
+            # Retention headroom is independent of the drafter's proof drop.
+            # DSpark siblings can diverge before the final aligned block too.
+            use_eagle=bool(self.eagle_group_ids),
         )
         if os.environ.get("V4FLASH_KV_SHARED_REPLAY") == "1":
             # This candidate supports regular local full/SWA managers only.
