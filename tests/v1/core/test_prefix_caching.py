@@ -153,6 +153,58 @@ def _auto_init_hash_fn(request):
     init_none_hash(hash_fn)
 
 
+@pytest.mark.parametrize("use_eagle", [False, True])
+def test_soft_checkpoint_retains_shared_sibling_after_ordinary_eviction(
+    monkeypatch, use_eagle
+):
+    """DSpark without a block drop must still protect the shared replay tail."""
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT", "1")
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT_PAGES", "16")
+    monkeypatch.setenv("V4FLASH_KV_SHARED_REPLAY", "1")
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["full"],
+                FullAttentionSpec(
+                    block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float16
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["draft"],
+                SlidingWindowSpec(
+                    block_size=8,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                    sliding_window=16,
+                ),
+                is_eagle_group=True,
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=512,
+        hash_block_size=8,
+        retention_interval=32,
+        use_eagle=use_eagle,
+    )
+    producer = make_request("producer", list(range(136)), 8, sha256)
+    assert manager.allocate_slots(producer, 136) is not None
+    manager.cache_blocks(producer, 136)
+    manager.free(producer)
+
+    state = manager.block_pool._soft_checkpoint
+    # Evict only ordinary pages; the producer's complete checkpoint must survive.
+    manager.block_pool.get_new_blocks(state.queue.ordinary.num_free_blocks)
+    consumer = make_request("consumer", list(range(120)) + [777] * 48, 8, sha256)
+    _, hit, _ = manager.get_computed_blocks(consumer)
+    assert state.metrics["protected_victims"] == 0
+    assert hit == 96
+
+
 def make_request(
     request_id: str,
     prompt_token_ids: list[int],
