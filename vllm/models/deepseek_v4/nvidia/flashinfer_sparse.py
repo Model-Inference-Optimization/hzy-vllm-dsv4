@@ -44,6 +44,7 @@ logger = init_logger(__name__)
 
 _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
 _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
+_flashinfer_dsv4_retired_workspaces: list[torch.Tensor] = []
 
 
 def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
@@ -56,6 +57,49 @@ def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
         )
         _flashinfer_dsv4_workspace_by_device[device] = workspace
     return workspace
+
+
+def run_flashinfer_sm120_sparse_attention(**kwargs) -> None:
+    """Grow scratch for the resolved decode plan without invalidating old graphs."""
+    query = kwargs["query"]
+    workspace = get_flashinfer_dsv4_workspace(query.device)
+    try:
+        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+            **kwargs, workspace_buffer=workspace
+        )
+    except ValueError as error:
+        if str(error) != "attention workspace insufficient for resolved plan":
+            raise
+        # FlashInfer checks capacity before launching its attention kernels.
+        # Its SM120 decode ABI reserves every 64-slot chunk, independently of
+        # active split count, followed by partial and final float32 LSE slabs.
+        tokens, heads = query.shape[:2]
+        scratch_heads = 8 if heads == 8 else ((heads + 15) // 16) * 16
+        chunks = (kwargs["sparse_indices"].shape[-1] + 63) // 64
+        extra = kwargs.get("extra_sparse_indices")
+        if extra is not None:
+            chunks += (extra.shape[-1] + 63) // 64
+        slots = tokens * scratch_heads * chunks
+        required = slots * (512 * 2 + 4) + tokens * heads * 4 + 48
+        if required <= workspace.numel():
+            raise
+        replacement = torch.empty(required, dtype=torch.uint8, device=query.device)
+        # Earlier captured shapes still contain the old address. Never free
+        # their storage when a later shape needs a larger slab.
+        _flashinfer_dsv4_retired_workspaces.append(workspace)
+        _flashinfer_dsv4_workspace_by_device[query.device] = replacement
+        logger.info(
+            "Growing FlashInfer SM120 attention workspace from %d to %d bytes "
+            "for tokens=%d, heads=%d, chunks=%d",
+            workspace.numel(),
+            required,
+            tokens,
+            heads,
+            chunks,
+        )
+        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+            **kwargs, workspace_buffer=replacement
+        )
 
 
 def packed_block_span(pool: torch.Tensor) -> int:
@@ -853,10 +897,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
-        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+        run_flashinfer_sm120_sparse_attention(
             query=q,
             swa_kv_cache=swa_cache,
-            workspace_buffer=self._get_workspace(q.device),
             sparse_indices=swa_indices,
             compressed_kv_cache=extra_cache,
             out=output,
@@ -972,10 +1015,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
-            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+            run_flashinfer_sm120_sparse_attention(
                 query=q_chunk,
                 swa_kv_cache=swa_kv_paged,
-                workspace_buffer=self._get_workspace(q.device),
                 sparse_indices=swa_indices_chunk,
                 compressed_kv_cache=extra_kv_paged,
                 out=output[query_start:query_end],

@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm.config import set_current_vllm_config
@@ -16,6 +17,57 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseSM120Backend,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dsv4_workspace_growth_preserves_earlier_graph_replay(monkeypatch) -> None:
+    """A larger capture must not free scratch still referenced by an old graph."""
+    import vllm.models.deepseek_v4.nvidia.flashinfer_sparse as backend
+
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 sparse MLA")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    workspaces = {device: torch.empty(64, dtype=torch.uint8, device=device)}
+    retired: list[torch.Tensor] = []
+    monkeypatch.setattr(backend, "_flashinfer_dsv4_workspace_by_device", workspaces)
+    monkeypatch.setattr(backend, "_flashinfer_dsv4_retired_workspaces", retired)
+    cache = torch.zeros((1, 256, 1, 584), dtype=torch.uint8, device=device)
+    extra_cache = torch.zeros((1, 64, 1, 584), dtype=torch.uint8, device=device)
+    captured = []
+    for tokens in (2, 16):
+        query = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device)
+        output = torch.empty_like(query)
+        kwargs = dict(
+            query=query,
+            swa_kv_cache=cache,
+            compressed_kv_cache=extra_cache,
+            sparse_indices=torch.zeros((tokens, 128), dtype=torch.int32, device=device),
+            extra_sparse_indices=torch.zeros(
+                (tokens, 1, 512), dtype=torch.int32, device=device
+            ),
+            swa_topk_lens=torch.full((tokens,), 128, dtype=torch.int32, device=device),
+            extra_sparse_topk_lens=torch.full(
+                (tokens,), 512, dtype=torch.int32, device=device
+            ),
+            out=output,
+            bmm1_scale=512**-0.5,
+            kv_layout="NHD",
+        )
+        for _ in range(3):
+            backend.run_flashinfer_sm120_sparse_attention(**kwargs)
+        torch.accelerator.synchronize()
+        expected = output.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            backend.run_flashinfer_sm120_sparse_attention(**kwargs)
+        captured.append((graph, output, expected))
+    assert len(retired) == 2
+    assert workspaces[device].numel() > retired[-1].numel()
+    for graph, output, expected in captured:
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(output, expected)
 
 
 def _fake_vllm_config(model_type: str) -> SimpleNamespace:
