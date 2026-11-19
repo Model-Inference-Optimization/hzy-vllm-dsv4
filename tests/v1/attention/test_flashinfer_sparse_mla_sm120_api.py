@@ -43,11 +43,11 @@ def test_dsv4_workspace_growth_preserves_earlier_graph_replay(monkeypatch) -> No
             compressed_kv_cache=extra_cache,
             sparse_indices=torch.zeros((tokens, 128), dtype=torch.int32, device=device),
             extra_sparse_indices=torch.zeros(
-                (tokens, 1, 512), dtype=torch.int32, device=device
+                (tokens, 1, 8192), dtype=torch.int32, device=device
             ),
             swa_topk_lens=torch.full((tokens,), 128, dtype=torch.int32, device=device),
             extra_sparse_topk_lens=torch.full(
-                (tokens,), 512, dtype=torch.int32, device=device
+                (tokens,), 8192, dtype=torch.int32, device=device
             ),
             out=output,
             bmm1_scale=512**-0.5,
