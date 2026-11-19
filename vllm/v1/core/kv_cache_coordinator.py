@@ -375,11 +375,24 @@ class KVCacheCoordinator(ABC):
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             self.scheduler_block_size,
-            # Retention headroom is independent of the drafter's proof drop.
-            # DSpark siblings can diverge before the final aligned block too.
-            use_eagle=bool(self.eagle_group_ids),
+            use_eagle=bool(self.drop_eagle_group_ids),
         )
         if os.environ.get("V4FLASH_KV_SHARED_REPLAY") == "1":
+            # Shared-prefix protection needs headroom even when a no-drop
+            # drafter has no EAGLE-tagged groups. Keep the ordinary replay
+            # boundary too; selecting a lower protected checkpoint must not
+            # remove a valid identical-prompt resume point.
+            boundaries = tuple(
+                sorted(
+                    set(boundaries).union(
+                        replay_boundaries(
+                            request.num_prompt_tokens,
+                            self.scheduler_block_size,
+                            use_eagle=True,
+                        )
+                    )
+                )
+            )
             # This candidate supports regular local full/SWA managers only.
             # A mask cannot materialize a Mamba snapshot or a connector load.
             if self.enable_partial_hash_hits or any(

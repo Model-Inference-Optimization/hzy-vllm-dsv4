@@ -154,8 +154,10 @@ def _auto_init_hash_fn(request):
 
 
 @pytest.mark.parametrize("use_eagle", [False, True])
+@pytest.mark.parametrize("flag_draft", [False, True])
+@pytest.mark.parametrize("retention_interval", [0, 32])
 def test_soft_checkpoint_retains_shared_sibling_after_ordinary_eviction(
-    monkeypatch, use_eagle
+    monkeypatch, use_eagle, flag_draft, retention_interval
 ):
     """DSpark without a block drop must still protect the shared replay tail."""
     monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT", "1")
@@ -180,7 +182,7 @@ def test_soft_checkpoint_retains_shared_sibling_after_ordinary_eviction(
                     dtype=torch.float16,
                     sliding_window=16,
                 ),
-                is_eagle_group=True,
+                is_eagle_group=flag_draft,
             ),
         ],
     )
@@ -188,7 +190,7 @@ def test_soft_checkpoint_retains_shared_sibling_after_ordinary_eviction(
         config,
         max_model_len=512,
         hash_block_size=8,
-        retention_interval=32,
+        retention_interval=retention_interval,
         use_eagle=use_eagle,
     )
     producer = make_request("producer", list(range(136)), 8, sha256)
@@ -197,6 +199,14 @@ def test_soft_checkpoint_retains_shared_sibling_after_ordinary_eviction(
     manager.free(producer)
 
     state = manager.block_pool._soft_checkpoint
+    if not use_eagle:
+        original_keys = set(state.bundles)
+        resend = make_request("resend", list(range(136)), 8, sha256)
+        _, resend_hit, _ = manager.get_computed_blocks(resend)
+        assert resend_hit == 128
+        # The probe must not add protected pages to the producer's checkpoint.
+        for key in set(state.bundles) - original_keys:
+            state.drop(key)
     # Evict only ordinary pages; the producer's complete checkpoint must survive.
     manager.block_pool.get_new_blocks(state.queue.ordinary.num_free_blocks)
     consumer = make_request("consumer", list(range(120)) + [777] * 48, 8, sha256)
