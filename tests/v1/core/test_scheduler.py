@@ -1176,7 +1176,8 @@ def test_dp_prefill_cancel_clears_hold_and_empty_wave_resets_cap():
         scheduler.set_dp_prefill_policy(*policy)
         return policy
 
-    running, cancelled, next_request = create_requests(num_requests=3, num_tokens=8192)
+    (running,) = create_requests(num_requests=1, num_tokens=128, req_ids=["decode"])
+    cancelled, next_request = create_requests(num_requests=2, num_tokens=8192)
     scheduler.add_request(running)
     first = scheduler.schedule()
     scheduler.update_from_output(
