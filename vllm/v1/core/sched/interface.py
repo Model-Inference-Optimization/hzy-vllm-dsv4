@@ -36,6 +36,21 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    dp_prefill_last_rows = 0
+
+    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
+        """Set an optional DP prefill input-token cap."""
+        if hold or token_cap != 0:
+            raise NotImplementedError
+
+    def dp_prefill_work_counts(self) -> tuple[int, int, int]:
+        """Return presence of prefill, decode and in-progress prefill work."""
+        return 0, 0, 0
+
+    def dp_prefill_head_rows(self) -> int:
+        """Estimate uncached rows of the next prefill without allocating KV."""
+        return 0
+
     @abstractmethod
     def __init__(
         self,

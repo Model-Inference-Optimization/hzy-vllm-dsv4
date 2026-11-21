@@ -1107,6 +1107,110 @@ def test_encoder_only_prompt_longer_than_budget_is_chunked():
     assert third.num_scheduled_tokens[request.request_id] == 452
 
 
+def test_dp_prefill_token_cap_and_work_counts():
+    """The candidate cap bounds prompt rows while leaving decode work visible."""
+    scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=8192)
+    request = create_requests(num_requests=1, num_tokens=8192, req_ids=["capped"])[0]
+    scheduler.add_request(request)
+    assert scheduler.dp_prefill_work_counts() == (1, 0, 0)
+    scheduler.set_dp_prefill_policy(False, 4096)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["capped"] == 4096
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["capped"],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert scheduler.dp_prefill_work_counts() == (1, 0, 1)
+    scheduler.set_dp_prefill_policy(False, 0)
+    assert scheduler.dp_prefill_token_cap == 0
+
+
+def test_dp_prefill_alignment_waits_for_measured_solo_mixed_step():
+    from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
+
+    alignment = PrefillAlignment()
+    for step in range(8):
+        assert alignment.advance(0, 4, 0, step * 0.058) == (False, 0)
+    assert alignment.enabled
+    assert alignment.advance(1, 4, 0, 1.0) == (True, 4096)
+    assert alignment.advance(1, 4, 0, 1.515) == (True, 4096)
+    assert alignment.advance(1, 4, 0, 1.517) == (False, 4096)
+    assert alignment.advance(2, 4, 0, 2.0) == (False, 4096)
+    assert alignment.advance(1, 4, 1, 2.1) == (False, 4096)
+    assert alignment.advance(1, 3, 0, 2.2) == (False, 4096)
+    assert PrefillAlignment().advance(4, 0, 0, 0) == (False, 0)
+
+
+def test_dp_variable_prefill_wait_and_single_prompt_cap():
+    from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
+
+    scheduler = create_scheduler(max_num_batched_tokens=8192)
+    assert scheduler.dp_prefill_head_rows() == 0
+    (request,) = create_requests(num_requests=1, num_tokens=6144)
+    scheduler.add_request(request)
+    assert scheduler.dp_prefill_head_rows() == 6144
+
+    alignment = PrefillAlignment(enabled=True)
+    assert alignment.advance(1, 4, 0, 1.0, head_rows=256) == (True, 4096)
+    assert alignment.advance(1, 4, 0, 1.04, head_rows=256) == (False, 4096)
+    assert alignment.advance(2, 4, 0, 2.0, head_rows=6144) == (False, 6144)
+    scheduler.set_dp_prefill_policy(False, 6144)
+    assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 6144
+
+
+def test_dp_prefill_cancel_clears_hold_and_empty_wave_resets_cap():
+    from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
+
+    scheduler = create_scheduler(max_num_batched_tokens=8192)
+    alignment = PrefillAlignment()
+
+    def update_policy(peer_decode, now):
+        prefill, decode, continuing = scheduler.dp_prefill_work_counts()
+        policy = alignment.advance(prefill, decode + peer_decode, continuing, now)
+        scheduler.set_dp_prefill_policy(*policy)
+        return policy
+
+    running, cancelled, next_request = create_requests(num_requests=3, num_tokens=8192)
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[running.request_id],
+            sampled_token_ids=[[1]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert scheduler.dp_prefill_work_counts() == (0, 1, 0)
+    for step in range(8):
+        assert update_policy(3, step * 0.058) == (False, 0)
+    scheduler.add_request(cancelled)
+    assert update_policy(3, 1.0) == (True, 4096)
+    assert cancelled.request_id not in scheduler.schedule().num_scheduled_tokens
+    scheduler.finish_requests(cancelled.request_id, RequestStatus.FINISHED_ABORTED)
+    assert update_policy(3, 1.2) == (False, 0)
+    assert alignment.solo_since is None
+    scheduler.finish_requests(running.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.dp_prefill_work_counts() == (0, 0, 0)
+    assert not scheduler.has_unfinished_requests()
+    assert update_policy(0, 1.3) == (False, 0)
+
+    # Wave completion resets the alignment state and scheduler policy.
+    alignment = PrefillAlignment()
+    scheduler.set_dp_prefill_policy(False, 0)
+    scheduler.add_request(next_request)
+    assert update_policy(0, 1.4) == (False, 0)
+    assert scheduler.schedule().num_scheduled_tokens[next_request.request_id] == 8192
+
+
 @pytest.mark.parametrize("has_running", [True, False])
 def test_schedule_prefills_gating(has_running: bool):
     """DP prefill-balancing gate: when `throttle_prefills` is True, a new

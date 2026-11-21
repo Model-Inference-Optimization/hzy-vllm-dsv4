@@ -392,6 +392,8 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        self.dp_prefill_hold = False
+        self.dp_prefill_token_cap = 0
         # The DP engine core drives this cadence from a counter shared across
         # ranks; an engine without one never throttles, so apply the interval
         # locally, timed from the last prefill-carrying step. Three regimes:
@@ -713,6 +715,41 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
+        self.dp_prefill_hold = hold
+        self.dp_prefill_token_cap = token_cap
+
+    def dp_prefill_work_counts(self) -> tuple[int, int, int]:
+        continuing = bool(self._inflight_prefills) or any(
+            request.is_prefill_chunk for request in self.running
+        )
+        prefill = continuing or bool(
+            self.waiting or self.kv_holding_waiting or self.async_kv_waiting
+        )
+        decode = any(
+            not request.is_prefill_chunk and request.num_output_tokens > 0
+            for request in self.running
+        )
+        return int(prefill), int(decode), int(continuing)
+
+    def dp_prefill_head_rows(self) -> int:
+        budget = self.scheduler_config.max_num_batched_tokens
+        for request in self.running:
+            if request.is_prefill_chunk:
+                return min(
+                    budget, max(0, request.num_tokens - request.num_computed_tokens)
+                )
+        queue = self.kv_holding_waiting or self._next_waiting_queue(take_async_kv=True)
+        if not queue:
+            return 0
+        request = queue.peek_request()
+        if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            return 0
+        computed = request.num_computed_tokens
+        if computed == 0:
+            computed = self.kv_cache_manager.get_num_cached_tokens(request)
+        return min(budget, max(0, request.num_tokens - computed))
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -736,6 +773,7 @@ class Scheduler(SchedulerInterface):
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
+        prefill_budget = self.dp_prefill_token_cap or input_budget
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -863,6 +901,9 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
 
+            if request.is_prefill_chunk:
+                num_new_tokens = min(num_new_tokens, prefill_budget)
+
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
             num_new_tokens = min(
@@ -969,6 +1010,8 @@ class Scheduler(SchedulerInterface):
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
                             input_budget += restored + draft_slots
+                            if preempted_req.is_prefill_chunk:
+                                prefill_budget += restored
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
@@ -1017,6 +1060,8 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            if request.is_prefill_chunk:
+                prefill_budget -= num_new_tokens
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1337,7 +1382,9 @@ class Scheduler(SchedulerInterface):
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
-                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+                elif (defer_prefills or self.dp_prefill_hold) and (
+                    num_computed_tokens < request.num_tokens - 1
+                ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
@@ -1354,6 +1401,14 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+
+                    if (
+                        self.dp_prefill_token_cap
+                        and num_computed_tokens < request.num_tokens - 1
+                    ):
+                        request_token_budget = min(request_token_budget, prefill_budget)
+                        if request_token_budget <= 0:
+                            break
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -1652,6 +1707,8 @@ class Scheduler(SchedulerInterface):
                 # and every remote-KV resume, since those set
                 # num_computed_tokens = num_tokens - 1.
                 prefill_admitted |= num_computed_tokens < request.num_tokens - 1
+                if num_computed_tokens < request.num_tokens - 1:
+                    prefill_budget -= num_new_tokens
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
@@ -1687,6 +1744,10 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        self.dp_prefill_last_rows = (
+            self.dp_prefill_token_cap or self.scheduler_config.max_num_batched_tokens
+        ) - prefill_budget
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())

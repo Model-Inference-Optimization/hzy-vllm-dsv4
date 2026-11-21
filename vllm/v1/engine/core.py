@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import csv
 import gc
 import os
 import queue
@@ -15,7 +16,7 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from typing import Any, TypeVar, cast, get_args
+from typing import Any, TextIO, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
@@ -33,6 +34,7 @@ from vllm.distributed import (
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.utils import cpu_all_reduce_
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -74,6 +76,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -2576,6 +2579,23 @@ class DPEngineCoreProc(EngineCoreProc):
         scheduler_config = vllm_config.scheduler_config
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        self.dp_prefill_align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
+        self.dp_prefill_variable = os.environ.get("V4FLASH_DP_PREFILL_VARIABLE") == "1"
+        self.dp_prefill_phase = PrefillAlignment()
+        self.dp_prefill_trace: ExitStack | None = None
+        self.dp_prefill_trace_file: TextIO | None = None
+        self.dp_prefill_write: Callable[[Sequence[str | int]], object] | None = None
+        parallel_config = vllm_config.parallel_config
+        if self.dp_prefill_align and (
+            parallel_config.data_parallel_size != 4
+            or parallel_config.enable_elastic_ep
+            or parallel_config.enable_fault_tolerance
+            or parallel_config.data_parallel_external_lb
+            or self.prefill_schedule_interval != 1
+        ):
+            raise ValueError(
+                "DP prefill alignment requires fixed local DP4 and interval 1"
+            )
 
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.
@@ -2622,9 +2642,45 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_size = dp_size
         dp_group, dp_store = parallel_config.stateless_init_dp_group(return_store=True)
         self.dp_group, self.dp_store = dp_group, dp_store
+        trace_dir = os.environ.get("V4FLASH_DP_PREFILL_TRACE_DIR")
+        if self.dp_prefill_align and trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+            self.dp_prefill_trace = ExitStack()
+            # Keep the buffer open for the lifetime of the EngineCore.
+            trace_file = self.dp_prefill_trace.enter_context(
+                open(  # noqa: SIM115
+                    os.path.join(trace_dir, f"rank-{dp_rank}.csv"),
+                    "x",
+                    buffering=65536,
+                    newline="",
+                )
+            )
+            self.dp_prefill_trace_file = trace_file
+            self.dp_prefill_write = csv.writer(trace_file).writerow
+            self.dp_prefill_write(
+                (
+                    "time_ns",
+                    "wave",
+                    "step",
+                    "prefill_ranks",
+                    "decode_ranks",
+                    "continuing_ranks",
+                    "local_prefill",
+                    "enabled",
+                    "hold",
+                    "cap",
+                    "probe_ns",
+                    "head_rows",
+                    "scheduled_prefill_rows",
+                )
+            )
 
     def shutdown(self):
-        super().shutdown()
+        try:
+            super().shutdown()
+        finally:
+            if self.dp_prefill_trace is not None:
+                self.dp_prefill_trace.close()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
 
@@ -2733,10 +2789,53 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
+    def _prepare_dp_prefill_alignment(self) -> tuple[int, ...]:
+        import torch
+
+        trace = self.dp_prefill_trace is not None
+        probe_start = time.monotonic_ns() if trace else 0
+        counts = self.scheduler.dp_prefill_work_counts()
+        state = torch.tensor(counts, dtype=torch.int32, device="cpu")
+        cpu_all_reduce_(
+            state,
+            self.dp_group,
+            timeout=self.vllm_config.parallel_config.cpu_distributed_timeout,
+        )
+        prefill_ranks, decode_ranks, continuing_ranks = state.tolist()
+        head_rows = None
+        if self.dp_prefill_variable:
+            head_rows = (
+                self.scheduler.dp_prefill_head_rows()
+                if self.dp_prefill_phase.enabled and counts[0]
+                else 0
+            )
+        hold, budget = self.dp_prefill_phase.advance(
+            prefill_ranks,
+            decode_ranks,
+            continuing_ranks,
+            time.monotonic(),
+            head_rows=head_rows,
+        )
+        self.scheduler.set_dp_prefill_policy(hold, budget)
+        if not trace:
+            return ()
+        return (
+            time.time_ns(),
+            self.current_wave,
+            self.step_counter,
+            prefill_ranks,
+            decode_ranks,
+            continuing_ranks,
+            counts[0],
+            int(self.dp_prefill_phase.enabled),
+            int(hold and bool(counts[0])),
+            budget,
+            time.monotonic_ns() - probe_start,
+            head_rows if head_rows is not None else -1,
+        )
+
     def _should_throttle_prefills(self) -> bool:
-        # Throttle new prefills to cadence-aligned steps for DP balancing.
-        # step_counter is identical across DP ranks. On a fresh wave the
-        # counter is 0, so prefills are admitted immediately after idle.
+        # step_counter is shared across DP ranks. Fresh waves admit immediately.
         return (
             self.prefill_schedule_interval > 1
             and self.step_counter % self.prefill_schedule_interval != 0
@@ -2772,7 +2871,20 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
+            # The first model step includes ranks still being woken by the
+            # coordinator. Only join this probe after the existing wave
+            # consensus has run once and all ranks are stepping.
+            observation: tuple[int, ...] = ()
+            if self.dp_prefill_align and self.step_counter > 0:
+                observation = self._prepare_dp_prefill_alignment()
+            if observation:
+                self.scheduler.dp_prefill_last_rows = 0
             executed = self._process_engine_step()
+            if observation:
+                assert self.dp_prefill_write is not None
+                self.dp_prefill_write(
+                    (*observation, self.scheduler.dp_prefill_last_rows)
+                )
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
@@ -2816,6 +2928,11 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Increment wave count and reset step counter.
                 self.current_wave += 1
                 self.step_counter = 0
+                if self.dp_prefill_align:
+                    self.dp_prefill_phase = PrefillAlignment()
+                    self.scheduler.set_dp_prefill_policy(False, 0)
+                    if self.dp_prefill_trace_file is not None:
+                        self.dp_prefill_trace_file.flush()
             elif (
                 not was_running
                 and self.has_coordinator
