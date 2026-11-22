@@ -109,3 +109,34 @@ If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs
 ## Media Kit
 
 - If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)
+
+## Local DSV4 version lines
+
+| Branch | Role |
+| --- | --- |
+| `main` | Mirror of upstream vLLM. |
+| `dsv4-0.32` | Frozen 0.32 rollback line based on `base-v0.32.0`. |
+| `dsv4-0.34` | 0.34 adopted code, ported independently from upstream `v0.34.0`. It may include test and documentation commits beyond the latest adopted tag. |
+| `exp/<topic>` | Short-lived candidate branch cut from `dsv4-0.34`. |
+
+Branches identify development lines. Adopted snapshots use `adopted-<date>[-topic]` tags. On adoption, fast-forward the candidate into `dsv4-0.34`, tag the snapshot and delete the candidate branch. On closure, create an `archive/<name>` tag at its tip, verify that the commit is reachable, then delete the branch. This clone's `origin` is upstream vLLM. It has no project remote.
+
+| Adopted tag | Code snapshot | Runtime |
+| --- | --- | --- |
+| `adopted-2026-11-22-heartbeat` | `b29e8fa59` | `~/runtimes/vllm034-checkpoint-heartbeat-b29e8fa59-20261122` |
+| `adopted-2026-11-21-fixed-prefill` | `40b2e9dae`, rollback | `~/runtimes/vllm034-fixed-prefill-40b2e9dae-20261121` |
+| `adopted-2026-11-21` | `f2c2cb6ee`, earlier 0.34 rollback | `~/runtimes/vllm034-checkpoint-f2c2cb6ee-20261119` |
+| `adopted-2026-11-18` | `c63bc4c73`, 0.32 rollback | `~/2026-11-17-uneven-lifetime-event/runtime-uneven-shared-lifetime-event-return` |
+
+The adopted service keeps fixed DP prefill coordination enabled. Variable coordination and per-step CSV tracing remain disabled. The configuration and rollback line are recorded in the [lab STATE](../dsv4flash-lab/experiments/STATE.md). The fixed-prefill parent runtime has a [per-file provenance audit](../dsv4flash-lab/experiments/reports/2026-11-22-采用runtime溯源.md). The heartbeat runtime derives from that overlay and changes the ordered checkpoint publisher hook and engine progress polling, as recorded in the [runtime build manifest](../dsv4flash-lab/experiments/derived/20261122-hb-d91fa75/runtime-build.json).
+
+| Historical branch name | Current reference |
+| --- | --- |
+| `dsv4-opt` | `dsv4-0.32` |
+| `dsv4-v034-adapt-20261119`, the former 0.34 exploration line | `archive/0.34-exploration-20261121` at `2565a9999`, including closed prototypes and fixed-prefill development originals |
+| `dsv4-0.34-adopted` | Deleted. Its adopted snapshot is `adopted-2026-11-21-fixed-prefill`. |
+| `dsv4-0.34-checkpoint-heartbeat`, later `exp/cache-checkpoint-heartbeat` | Deleted after adoption. Its snapshot is `adopted-2026-11-22-heartbeat`. |
+| `dsv4-0.34-fixed-prefill-candidate` | Deleted after the verified test patch was integrated. Source commit `2b9b17151` is preserved by `archive/0.34-fixed-prefill-test-source` and integrated as `fdc1b9ccd`. |
+| `dsv4-0.34-kv-diagnostic` | `archive/0.34-kv-diagnostic` at `25ef0ed0a` |
+
+The KV sizing, allocator replay and SM120 workspace work is documented in the [KV capacity and steady-state report](../dsv4flash-lab/experiments/reports/2026-11-19-vLLM034-KV容量与稳态.md). Its overlays were generated from `d17df001b` and `25ef0ed0a` using the lab's `scripts/runtime/kv_diagnostic.py`.
