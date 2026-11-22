@@ -25,6 +25,9 @@ from pathlib import Path
 
 from .cache_checkpoint_publisher import EngineCheckpointPublisher
 
+# The deployed announcement lease is 30 seconds.
+LIVE_HEARTBEAT_INTERVAL_S = 5.0
+
 
 @dataclass(frozen=True)
 class _RequestContext:
@@ -130,6 +133,7 @@ class _DiagnosticTrace:
         self.config_sha256 = config_sha256
         self.error = None
         self.live_sink = None
+        self.last_live_publication = 0.0
         if os.environ.get("DSV4_CHECKPOINT_SHARED_CONFIG"):
             try:
                 from common.cache_checkpoint_live import create_live_sink
@@ -146,6 +150,7 @@ class _DiagnosticTrace:
         if self.stream is None:
             if self.live_sink is not None:
                 self.live_sink.publish(record_type, value)
+                self.last_live_publication = time.monotonic()
             return
         record = dict(
             schema="cache-checkpoint-diagnostic-trace-v1",
@@ -168,6 +173,7 @@ class _DiagnosticTrace:
             # Opt-in synchronous local RPC, for the finite shared-state
             # diagnostic only. The same owner commits and forwards notices.
             self.live_sink.publish(record_type, value)
+            self.last_live_publication = time.monotonic()
 
     def failed(self, reason):
         if self.error is not None:
@@ -220,8 +226,8 @@ def bootstrap_trace(scheduler, vllm_config):
     The engine patch calls this after constructing its scheduler. Rank comes
     solely from ParallelConfig. Each rank creates a new private directory and
     exclusively writes one JSONL file. Optional shared-state diagnostics add
-    synchronous local UDS delivery; no background timer runs. A heartbeat at
-    lookup completion does not provide continuous liveness.
+    synchronous local UDS delivery. The engine owner polls liveness during
+    steps and bounded idle waits.
     """
     configured = os.environ.get("DSV4_CHECKPOINT_TRACE_CONFIG")
     if not configured:
@@ -281,6 +287,31 @@ def bootstrap_trace(scheduler, vllm_config):
             file=sys.stderr,
         )
         return None
+
+
+def live_heartbeat(publisher):
+    """Return an owner-thread poll callback for the live transport."""
+    if publisher is None:
+        return None
+    state = publisher.state
+    trace = state._cache_checkpoint_trace
+    if trace.live_sink is None:
+        return None
+
+    def poll():
+        if (
+            trace.error is not None
+            or time.monotonic() - trace.last_live_publication
+            < LIVE_HEARTBEAT_INTERVAL_S
+        ):
+            return
+        try:
+            publisher.heartbeat()
+            _flush_trace(state)
+        except Exception as exc:
+            _fail(publisher, f"checkpoint live heartbeat failed: {exc}")
+
+    return poll
 
 
 def _tokens(request):

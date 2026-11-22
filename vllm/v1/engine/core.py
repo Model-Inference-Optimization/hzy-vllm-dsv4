@@ -203,7 +203,8 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
-        cache_checkpoint_hooks.bootstrap_trace(self.scheduler, vllm_config)
+        publisher = cache_checkpoint_hooks.bootstrap_trace(self.scheduler, vllm_config)
+        self._checkpoint_heartbeat = cache_checkpoint_hooks.live_heartbeat(publisher)
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -1841,9 +1842,17 @@ class EngineCoreProc(EngineCore):
             block = self.process_input_queue_block
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                    if block and self._checkpoint_heartbeat is not None:
+                        req = self.input_queue.get(
+                            timeout=cache_checkpoint_hooks.LIVE_HEARTBEAT_INTERVAL_S
+                        )
+                    else:
+                        req = self.input_queue.get(block=block)
                 self._handle_client_request(*req)
             except queue.Empty:
+                if block and self._checkpoint_heartbeat is not None:
+                    self._checkpoint_heartbeat()
+                    continue
                 break
             if not block:
                 break
@@ -1867,6 +1876,8 @@ class EngineCoreProc(EngineCore):
             self.output_queue.put_nowait(output)
         # Post-step hook.
         self.post_step(model_executed)
+        if self._checkpoint_heartbeat is not None:
+            self._checkpoint_heartbeat()
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
