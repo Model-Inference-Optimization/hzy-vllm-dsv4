@@ -128,6 +128,8 @@ Branches identify development lines. Adopted snapshots use `adopted-<date>[-topi
 | `adopted-2026-11-21` | `f2c2cb6ee`, earlier 0.34 rollback | `~/runtimes/vllm034-checkpoint-f2c2cb6ee-20261119` |
 | `adopted-2026-11-18` | `c63bc4c73`, 0.32 rollback | `~/2026-11-17-uneven-lifetime-event/runtime-uneven-shared-lifetime-event-return` |
 
+The currently deployed runtime is `~/runtimes/vllm034-d8c1375cc-20261123`, built from `d8c1375cc`. Relative to `adopted-2026-11-22-heartbeat`, the build only relocates runtime code and fixes snapshot nonce retention, preserving service behavior. See the [runtime adoption and rollback report](../dsv4flash-lab/experiments/reports/2026-11-23-运行时归位.md).
+
 The adopted service keeps fixed DP prefill coordination enabled. Variable coordination and per-step CSV tracing remain disabled. The configuration and rollback line are recorded in the [lab STATE](../dsv4flash-lab/experiments/STATE.md). The fixed-prefill parent runtime has a [per-file provenance audit](../dsv4flash-lab/experiments/reports/2026-11-22-采用runtime溯源.md). The heartbeat runtime derives from that overlay and changes the ordered checkpoint publisher hook and engine progress polling, as recorded in the [runtime build manifest](../dsv4flash-lab/experiments/derived/20261122-hb-d91fa75/runtime-build.json).
 
 | Historical branch name | Current reference |
