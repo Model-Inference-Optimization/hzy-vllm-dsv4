@@ -199,7 +199,6 @@ class _LiveSink:
         )
         self.boot_id = publisher.boot_id
         self.watermark: int | None = None
-        self.nonces = set()
 
     def _fresh_snapshot(self, reason, *, recovery=None):
         begun = time.monotonic_ns()
@@ -211,10 +210,9 @@ class _LiveSink:
             or type(nonce) is not str
             or len(nonce) != 64
             or any(c not in "0123456789abcdef" for c in nonce)
-            or nonce in self.nonces
         ):
-            raise ValueError("fresh snapshot transaction nonce differs or was reused")
-        self.nonces.add(nonce)
+            raise ValueError("fresh snapshot transaction nonce is malformed")
+        # The authority consumes its pending nonce on installation.
         # Only the publisher owner can perform this call. Never use trace input
         # as a snapshot, even if it happens to have the same watermark.
         snapshot = _jsonable(self.publisher.snapshot_and_resume())

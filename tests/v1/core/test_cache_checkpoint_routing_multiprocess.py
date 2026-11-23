@@ -730,3 +730,37 @@ def test_live_heartbeat_retention_and_timeout_replay(tmp_path):
     )
     assert reply_delayed.is_set()
     assert max(rss_kib) - min(rss_kib) <= 8 * 1024
+
+
+def test_snapshot_reloads_do_not_retain_nonces_in_the_engine(tmp_path):
+    index = SharedCheckpointIndex(RANKS, NAMESPACE, block_size=BLOCK)
+    authority = CheckpointCoordinator(index)
+    socket_path = tmp_path / "nonce.sock"
+    engine = SimpleNamespace(epoch=0, bundles={})
+    publisher = EngineCheckpointPublisher(engine, 0, NAMESPACE, block_size=BLOCK)
+    config = dict(
+        rank_count=RANKS,
+        block_size=BLOCK,
+        socket_path=socket_path,
+        rpc_timeout_s=5,
+        trace_directory=str(tmp_path),
+        log_events=False,
+    )
+
+    with CheckpointIPCServer(socket_path, authority):
+        sink = _LiveSink(publisher, config, "cpu-test", index.namespace_sha256)
+        try:
+            for _ in range(513):
+                sink.publish("snapshot", asdict(publisher.snapshot_and_resume()))
+            assert not getattr(sink, "nonces", ())
+            inspection = sink.client.call("inspect_ranks")
+            assert inspection["publication"][0]["snapshots_installed"] == 513
+
+            challenge = sink.client.call("begin_snapshot", rank=0)
+            snapshot = asdict(publisher.snapshot_and_resume())
+            install = dict(rank=0, nonce=challenge["nonce"], snapshot=snapshot)
+            assert sink.client.call("install_snapshot", **install)["installed"]
+            with pytest.raises(CheckpointIPCRemoteError, match="already consumed"):
+                sink.client.call("install_snapshot", **install)
+        finally:
+            sink.close()
