@@ -136,7 +136,9 @@ class _DiagnosticTrace:
         self.last_live_publication = 0.0
         if os.environ.get("DSV4_CHECKPOINT_SHARED_CONFIG"):
             try:
-                from common.cache_checkpoint_live import create_live_sink
+                from vllm.v1.checkpoint_routing.cache_checkpoint_live import (
+                    create_live_sink,
+                )
 
                 self.live_sink = create_live_sink(publisher)
             except Exception:

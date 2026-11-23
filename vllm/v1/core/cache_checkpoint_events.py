@@ -26,6 +26,8 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+LIVENESS_EXPIRED = "announcement liveness expired; authoritative reinitialize required"
+
 
 @dataclass(frozen=True)
 class Checkpoint:
@@ -141,13 +143,11 @@ class CheckpointEventConsumer:
             and self._last_announcement is not None
             and now - self._last_announcement >= self._liveness_timeout_s
         ):
-            self._invalidate(
-                "announcement liveness expired; authoritative reinitialize required"
-            )
+            self._invalidate(LIVENESS_EXPIRED)
         return now
 
     @staticmethod
-    def _integer(value: int, name: str) -> None:
+    def _integer(value: object, name: str) -> None:
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
 
@@ -157,11 +157,11 @@ class CheckpointEventConsumer:
             raise ValueError("boot_id must be a canonical UUID")
 
     @staticmethod
-    def _bundle(value: str) -> None:
+    def _bundle(value: object) -> None:
         if not isinstance(value, str) or not value:
             raise ValueError("bundle_id must be a nonempty string")
 
-    def _checkpoint(self, value: Checkpoint) -> None:
+    def _checkpoint(self, value: object) -> None:
         if (
             type(value) is not Checkpoint
             or type(value.length) is not int
@@ -180,6 +180,17 @@ class CheckpointEventConsumer:
         self._trusted = False
         self._reason = reason
         self._last_announcement = None
+
+    def invalidate(self, reason: str) -> None:
+        """Withdraw confirmations after a caller-observed transport failure.
+
+        Stream watermarks and lifecycle bindings survive. Ordinary events
+        cannot restore trust; the owner must fetch a fresh engine snapshot.
+        """
+        if type(reason) is not str or not reason:
+            raise ValueError("invalidation requires a nonempty reason")
+        with self._lock:
+            self._invalidate(reason)
 
     def handoff_boot(self, boot_id: str) -> None:
         """Bind a new boot using authenticated worker lifecycle control.
@@ -269,11 +280,9 @@ class CheckpointEventConsumer:
                 if event.namespace_sha256 != self.namespace_sha256:
                     raise ValueError("event namespace differs from trusted binding")
                 self._boot(event.boot_id)
-                assert event.epoch is not None and event.seq is not None
                 self._integer(event.epoch, "epoch")
                 self._integer(event.seq, "seq")
                 if event.kind == "Heartbeat":
-                    assert event.watermark_seq is not None
                     self._integer(event.watermark_seq, "watermark_seq")
                     if event.watermark_seq != event.seq:
                         raise ValueError(
@@ -282,11 +291,9 @@ class CheckpointEventConsumer:
                 elif event.watermark_seq is not None:
                     raise ValueError("only Heartbeat can contain a watermark")
                 if event.kind == "Stored":
-                    assert event.bundle_id is not None and event.checkpoint is not None
                     self._bundle(event.bundle_id)
                     self._checkpoint(event.checkpoint)
                 elif event.kind == "Removed":
-                    assert event.bundle_id is not None
                     self._bundle(event.bundle_id)
                     if event.checkpoint is not None:
                         raise ValueError("Removed cannot contain a checkpoint")
@@ -387,7 +394,9 @@ class CheckpointEventConsumer:
                 reason=self._reason,
                 bundles=len(self._bundles),
                 exact_checkpoints=len(self._owners),
-                integration="CPU prototype; no engine or router integration",
+                integration=(
+                    "local consumer; live transport and routing are caller-owned"
+                ),
             )
             if self._liveness_timeout_s is not None:
                 if self._last_announcement is None:

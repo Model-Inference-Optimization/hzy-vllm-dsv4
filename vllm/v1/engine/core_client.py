@@ -1909,7 +1909,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         if os.environ.get("DSV4_CHECKPOINT_SHARED_CONFIG"):
             try:
-                from common.cache_checkpoint_live import notify_engine_outputs
+                from vllm.v1.checkpoint_routing.cache_checkpoint_live import (
+                    notify_engine_outputs,
+                )
 
                 notify_engine_outputs(outputs)
             except Exception:
