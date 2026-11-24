@@ -716,6 +716,8 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    dp_prefill_hold: bool = SchedulerConfig.dp_prefill_hold
+    dp_prefill_cap: bool = SchedulerConfig.dp_prefill_cap
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1827,6 +1829,12 @@ class EngineArgs:
             **scheduler_kwargs["prefill_schedule_interval"],
         )
         scheduler_group.add_argument(
+            "--dp-prefill-hold", **scheduler_kwargs["dp_prefill_hold"]
+        )
+        scheduler_group.add_argument(
+            "--dp-prefill-cap", **scheduler_kwargs["dp_prefill_cap"]
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
@@ -2712,6 +2720,8 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            dp_prefill_hold=self.dp_prefill_hold,
+            dp_prefill_cap=self.dp_prefill_cap,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,

@@ -39,6 +39,8 @@ class PrefillAlignment:
         now: float,
         *,
         head_rows: int | None = None,
+        hold_enabled: bool = True,
+        cap_enabled: bool = True,
     ) -> tuple[bool, int]:
         if not self.enabled:
             if prefill_ranks == 0 and decode_ranks == DP_RANKS:
@@ -50,7 +52,14 @@ class PrefillAlignment:
             self.solo_since = None
             return False, 0
         token_cap = PREFILL_ROWS if head_rows is None else max(PREFILL_ROWS, head_rows)
-        if prefill_ranks != 1 or decode_ranks != DP_RANKS or continuing_ranks:
+        if not cap_enabled:
+            token_cap = 0
+        if (
+            not hold_enabled
+            or prefill_ranks != 1
+            or decode_ranks != DP_RANKS
+            or continuing_ranks
+        ):
             self.solo_since = None
             return False, token_cap
         if self.solo_since is None:

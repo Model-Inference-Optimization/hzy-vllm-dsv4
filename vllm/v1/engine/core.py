@@ -2590,7 +2590,14 @@ class DPEngineCoreProc(EngineCoreProc):
         scheduler_config = vllm_config.scheduler_config
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
-        self.dp_prefill_align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
+        align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
+        self.dp_prefill_hold = align and scheduler_config.dp_prefill_hold
+        self.dp_prefill_cap = align and scheduler_config.dp_prefill_cap
+        self.dp_prefill_align = (
+            self.dp_prefill_hold
+            or self.dp_prefill_cap
+            or bool(os.environ.get("V4FLASH_DP_PREFILL_TRACE_DIR"))
+        )
         self.dp_prefill_variable = os.environ.get("V4FLASH_DP_PREFILL_VARIABLE") == "1"
         self.dp_prefill_phase = PrefillAlignment()
         self.dp_prefill_trace: ExitStack | None = None
@@ -2677,6 +2684,8 @@ class DPEngineCoreProc(EngineCoreProc):
                     "decode_ranks",
                     "continuing_ranks",
                     "local_prefill",
+                    "local_decode",
+                    "local_continuing",
                     "enabled",
                     "hold",
                     "cap",
@@ -2826,6 +2835,8 @@ class DPEngineCoreProc(EngineCoreProc):
             continuing_ranks,
             time.monotonic(),
             head_rows=head_rows,
+            hold_enabled=self.dp_prefill_hold,
+            cap_enabled=self.dp_prefill_cap,
         )
         self.scheduler.set_dp_prefill_policy(hold, budget)
         if not trace:
@@ -2837,7 +2848,7 @@ class DPEngineCoreProc(EngineCoreProc):
             prefill_ranks,
             decode_ranks,
             continuing_ranks,
-            counts[0],
+            *counts,
             int(self.dp_prefill_phase.enabled),
             int(hold and bool(counts[0])),
             budget,

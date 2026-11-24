@@ -220,6 +220,12 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    dp_prefill_hold: bool = True
+    """Allow fixed DP prefill coordination to defer a solo new prefill."""
+
+    dp_prefill_cap: bool = True
+    """Apply the fixed DP prefill budget after coordination arms."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -325,6 +331,8 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "dp_prefill_hold",
+            "dp_prefill_cap",
             "async_scheduling",
             "stream_interval",
         }
