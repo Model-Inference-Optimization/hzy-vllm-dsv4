@@ -1199,6 +1199,22 @@ def test_adaptive_dp_hold_uses_synchronized_elapsed_budget():
     assert policies[0].hold_elapsed_us == policies[1].hold_elapsed_us
 
 
+def test_adaptive_dp_hold_skips_heads_below_configured_rows():
+    from vllm.v1.core.sched.adaptive_prefill_hold import AdaptivePrefillHold
+
+    policy = AdaptivePrefillHold(200, pipeline_depth=2, minimum_head_rows=1024)
+    policy.decode_us = 38_000
+    policy.decode_reserves[3] = 38_000
+    policy.solo_costs[policy._shape(2048, 4096)] = 200_000
+
+    def advance(head_rows):
+        return policy.advance((1, 4, 0), [1, 0, 0, 0], 38_000, 0, (head_rows, 4096), 4)
+
+    assert not advance(512)
+    assert not advance(768)
+    assert advance(2048)
+
+
 def test_dp_prefill_cancel_clears_hold_and_empty_wave_resets_cap():
     from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
 

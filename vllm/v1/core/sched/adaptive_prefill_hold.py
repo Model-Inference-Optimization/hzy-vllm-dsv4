@@ -15,8 +15,14 @@ class StepSample:
 
 
 class AdaptivePrefillHold:
-    def __init__(self, budget_ms: float, pipeline_depth: int = 1):
+    def __init__(
+        self,
+        budget_ms: float,
+        pipeline_depth: int = 1,
+        minimum_head_rows: int = 0,
+    ):
         self.budget_us = int(budget_ms * 1000)
+        self.minimum_head_rows = minimum_head_rows
         self.decode_us = 0
         self.decode_reserves: dict[int, int] = {}
         self.prefill_pipeline: deque[StepSample] = deque(maxlen=pipeline_depth)
@@ -97,14 +103,15 @@ class AdaptivePrefillHold:
 
         current_ready = {rank for rank, value in enumerate(ready) if value}
         self.previous_full_decode = decode_ranks == len(ready)
-        eligible = (
+        solo_observed = (
             self.previous_full_decode
             and prefill_ranks == 1
             and not continuing_ranks
             and len(current_ready) == 1
             and head_shape[0] > 0
         )
-        self.previous_solo_shape = head_shape if eligible else (0, 0)
+        self.previous_solo_shape = head_shape if solo_observed else (0, 0)
+        eligible = solo_observed and head_shape[0] >= self.minimum_head_rows
 
         if not eligible:
             self.solo_rank = None

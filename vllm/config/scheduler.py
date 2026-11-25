@@ -231,6 +231,9 @@ class SchedulerConfig:
     )
     """Maximum added queue time for adaptive solo prefill hold, in milliseconds."""
 
+    dp_prefill_min_hold_rows: int = Field(default=0, ge=0)
+    """Minimum pending prefill rows required before adaptive hold may wait."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -339,6 +342,7 @@ class SchedulerConfig:
             "dp_prefill_hold",
             "dp_prefill_cap",
             "dp_prefill_ttft_budget_ms",
+            "dp_prefill_min_hold_rows",
             "async_scheduling",
             "stream_interval",
         }

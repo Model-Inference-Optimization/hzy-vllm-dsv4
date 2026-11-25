@@ -2596,7 +2596,9 @@ class DPEngineCoreProc(EngineCoreProc):
             None
             if adaptive_budget is None
             else AdaptivePrefillHold(
-                adaptive_budget, vllm_config.max_concurrent_batches
+                adaptive_budget,
+                vllm_config.max_concurrent_batches,
+                scheduler_config.dp_prefill_min_hold_rows,
             )
         )
         self.dp_prefill_step_ns = 0
