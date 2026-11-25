@@ -2844,25 +2844,27 @@ class DPEngineCoreProc(EngineCoreProc):
         local_state = list(counts)
         if adaptive is not None:
             elapsed_us = 0
-            if self.dp_rank == 0:
-                if self.dp_prefill_step_ns:
-                    elapsed_us = (probe_start - self.dp_prefill_step_ns) // 1000
-                self.dp_prefill_step_ns = probe_start
+            if self.dp_prefill_step_ns:
+                elapsed_us = (probe_start - self.dp_prefill_step_ns) // 1000
+            self.dp_prefill_step_ns = probe_start
             ready = counts[0] and not counts[2]
             rows, prior_context = (
                 self.scheduler.dp_prefill_head_shape() if ready else (0, 0)
             )
             local_state.extend(
                 (
-                    elapsed_us,
                     self.scheduler.dp_prefill_last_rows,
                     rows,
                     prior_context,
                     self.scheduler.dp_prefill_decode_rows(),
                 )
             )
+            local_rank = self.dp_group.rank()
+            elapsed_by_rank = [0] * self.dp_group.size()
+            elapsed_by_rank[local_rank] = elapsed_us
+            local_state.extend(elapsed_by_rank)
             rank_ready = [0] * self.dp_group.size()
-            rank_ready[self.dp_group.rank()] = int(rows > 0)
+            rank_ready[local_rank] = int(rows > 0)
             local_state.extend(rank_ready)
         dtype = torch.int64 if adaptive is not None else torch.int32
         state = torch.tensor(local_state, dtype=dtype, device="cpu")
@@ -2887,13 +2889,13 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             enabled = self.dp_prefill_phase.enabled
         else:
-            elapsed_us, previous_rows, head_rows, prior_context, decode_rows = shared[
-                3:8
-            ]
+            previous_rows, head_rows, prior_context, decode_rows = shared[3:7]
+            dp_size = self.dp_group.size()
+            elapsed_by_rank_us = tuple(shared[7 : 7 + dp_size])
             hold = adaptive.advance(
                 (prefill_ranks, decode_ranks, continuing_ranks),
-                shared[8:],
-                elapsed_us,
+                shared[7 + dp_size :],
+                elapsed_by_rank_us,
                 previous_rows,
                 (head_rows, prior_context),
                 decode_rows,

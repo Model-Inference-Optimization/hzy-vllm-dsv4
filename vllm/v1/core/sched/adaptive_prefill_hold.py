@@ -88,11 +88,12 @@ class AdaptivePrefillHold:
         self,
         counts: tuple[int, int, int],
         ready: list[int],
-        elapsed_us: int,
+        elapsed_by_rank_us: tuple[int, ...],
         previous_prefill_rows: int,
         head_shape: tuple[int, int],
         decode_rows: int,
     ) -> bool:
+        elapsed_us = max(elapsed_by_rank_us)
         prefill_ranks, decode_ranks, continuing_ranks = counts
         if self.hold_active:
             self.hold_elapsed_us += elapsed_us
