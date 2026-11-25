@@ -1175,26 +1175,28 @@ def test_adaptive_dp_hold_uses_synchronized_elapsed_budget():
 
     policies = [AdaptivePrefillHold(200, pipeline_depth=2) for _ in range(2)]
 
-    def advance(ready, elapsed_us, previous_rows=0):
+    def advance(ready, elapsed_by_rank_us, previous_rows=0):
         shared = (
             (sum(ready), 4, 0),
             ready,
-            elapsed_us,
+            elapsed_by_rank_us,
             previous_rows,
             (3500, 3000) if any(ready) else (0, 0),
             4,
         )
         return [policy.advance(*shared) for policy in policies]
 
-    assert advance([0, 0, 0, 0], 38_000) == [False, False]
-    assert advance([0, 0, 0, 0], 38_000) == [False, False]
-    assert advance([1, 0, 0, 0], 38_000) == [False, False]
-    assert advance([1, 1, 0, 0], 330_000, 3500) == [False, False]
-    assert advance([1, 0, 0, 0], 38_000) == [False, False]
-    assert advance([1, 0, 0, 0], 38_000) == [True, True]
-    for _ in range(4):
-        assert advance([1, 0, 0, 0], 38_000) == [True, True]
-    assert advance([1, 0, 0, 0], 38_000) == [False, False]
+    decode_elapsed = (38_000,) * 4
+    assert advance([0, 0, 0, 0], decode_elapsed) == [False, False]
+    assert advance([0, 0, 0, 0], decode_elapsed) == [False, False]
+    assert advance([1, 0, 0, 0], decode_elapsed) == [False, False]
+    assert advance([1, 1, 0, 0], (330_000,) * 4, 3500) == [False, False]
+    assert advance([1, 0, 0, 0], decode_elapsed) == [False, False]
+    assert advance([1, 0, 0, 0], decode_elapsed) == [True, True]
+    for _ in range(2):
+        assert advance([1, 0, 0, 0], decode_elapsed) == [True, True]
+    assert advance([1, 0, 0, 0], (38_000, 42_000, 38_000, 38_000)) == [True, True]
+    assert advance([1, 0, 0, 0], (38_000, 50_000, 38_000, 38_000)) == [False, False]
     assert policies[0].hold_exhausted
     assert policies[0].hold_elapsed_us == policies[1].hold_elapsed_us
 
@@ -1208,7 +1210,9 @@ def test_adaptive_dp_hold_skips_heads_below_configured_rows():
     policy.solo_costs[policy._shape(2048, 4096)] = 200_000
 
     def advance(head_rows):
-        return policy.advance((1, 4, 0), [1, 0, 0, 0], 38_000, 0, (head_rows, 4096), 4)
+        return policy.advance(
+            (1, 4, 0), [1, 0, 0, 0], (38_000,) * 4, 0, (head_rows, 4096), 4
+        )
 
     assert not advance(512)
     assert not advance(768)
