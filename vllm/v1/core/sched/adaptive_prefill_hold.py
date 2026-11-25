@@ -2,28 +2,81 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Learn DP prefill hold limits from the existing step handshake."""
 
+from collections import deque
+from dataclasses import dataclass
+
+
+@dataclass
+class StepSample:
+    prefill_rows: int
+    solo_context: int | None
+    elapsed_us: int
+    older_prefill_pending: bool
+
 
 class AdaptivePrefillHold:
-    def __init__(self, budget_ms: float):
+    def __init__(self, budget_ms: float, pipeline_depth: int = 1):
         self.budget_us = int(budget_ms * 1000)
         self.decode_us = 0
+        self.decode_reserves: dict[int, int] = {}
+        self.prefill_pipeline: deque[StepSample] = deque(maxlen=pipeline_depth)
         self.solo_costs: dict[tuple[int, int], int] = {}
         self.peer_gap_us: dict[int, int] = {}
         self.reset_wave()
 
     def reset_wave(self) -> None:
         self.elapsed_us = 0
+        self.previous_decode_shape = 0
+        self.prefill_pipeline.clear()
+        self.hold_deadline_ns = 0
+        self.hold_reserve_us = 0
+        self.reason = 0
         self.pending_arrivals: dict[int, int] = {}
         self.previous_ready: set[int] = set()
         self.previous_solo_shape = (0, 0)
         self.previous_full_decode = False
         self.solo_rank: int | None = None
-        self.hold_started_us = 0
         self.hold_limit_us = 0
 
     @staticmethod
     def _shape(rows: int, context: int) -> tuple[int, int]:
         return rows.bit_length(), (context + rows).bit_length()
+
+    def _observe_step(self, elapsed_us: int, prefill_rows: int) -> None:
+        if not elapsed_us:
+            return
+        previous_rows, previous_context = self.previous_solo_shape
+        pending = self.prefill_pipeline
+        if pending.maxlen == len(pending):
+            pending.popleft()
+        older_prefill_pending = any(sample.prefill_rows for sample in pending)
+        solo_context = (
+            previous_context
+            if self.previous_full_decode and 0 < prefill_rows <= previous_rows
+            else None
+        )
+        pending.append(
+            StepSample(prefill_rows, solo_context, elapsed_us, older_prefill_pending)
+        )
+        if not older_prefill_pending and not prefill_rows and self.previous_full_decode:
+            self.decode_us = elapsed_us
+            key = self.previous_decode_shape
+            self.decode_reserves[key] = max(
+                elapsed_us, self.decode_reserves.get(key, 0)
+            )
+        if len(pending) != pending.maxlen or not self.decode_us:
+            return
+        first, *following = pending
+        if (
+            first.solo_context is not None
+            and not first.older_prefill_pending
+            and not any(sample.prefill_rows for sample in following)
+        ):
+            # Async scheduling can pay the cost in a later host iteration.
+            # An isolated prefill is the only mixed batch in this interval.
+            elapsed = max(sample.elapsed_us for sample in pending)
+            shape = self._shape(first.prefill_rows, first.solo_context)
+            self.solo_costs[shape] = max(0, elapsed - self.decode_us)
 
     def advance(
         self,
@@ -32,16 +85,13 @@ class AdaptivePrefillHold:
         elapsed_us: int,
         previous_prefill_rows: int,
         head_shape: tuple[int, int],
+        decode_rows: int,
+        now_ns: int,
     ) -> bool:
         prefill_ranks, decode_ranks, continuing_ranks = counts
         self.elapsed_us += elapsed_us
-        prev_rows, prev_context = self.previous_solo_shape
-        if elapsed_us and self.previous_full_decode:
-            if 0 < previous_prefill_rows <= prev_rows:
-                cost = max(0, elapsed_us - self.decode_us)
-                self.solo_costs[self._shape(previous_prefill_rows, prev_context)] = cost
-            elif not previous_prefill_rows:
-                self.decode_us = elapsed_us
+        self._observe_step(elapsed_us, previous_prefill_rows)
+        self.previous_decode_shape = decode_rows.bit_length()
 
         current_ready = {rank for rank, value in enumerate(ready) if value}
         arrivals = current_ready - self.previous_ready
@@ -67,12 +117,14 @@ class AdaptivePrefillHold:
         if not eligible:
             self.solo_rank = None
             self.hold_limit_us = 0
+            self.hold_deadline_ns = 0
+            self.hold_reserve_us = 0
+            self.reason = 0
             return False
 
         rank = next(iter(current_ready))
-        if rank != self.solo_rank:
+        if rank != self.solo_rank or previous_prefill_rows:
             self.solo_rank = rank
-            self.hold_started_us = self.elapsed_us
             target = self._shape(*head_shape)
             cost = 0
             if self.solo_costs:
@@ -87,11 +139,23 @@ class AdaptivePrefillHold:
                 cost = self.solo_costs[closest] * 2 ** (target[0] - closest[0])
             peer_gap = self.peer_gap_us.get(rank, 0)
             self.hold_limit_us = int(min(self.budget_us, cost, peer_gap))
+            self.hold_deadline_ns = now_ns + self.hold_limit_us * 1000
+            if not self.solo_costs or not self.decode_us:
+                self.reason = 1  # still learning step cost
+            elif not peer_gap:
+                self.reason = 2  # awaiting a peer interval sample
+            elif cost <= peer_gap and cost <= self.budget_us:
+                self.reason = 3  # limited by modeled GPU time saved
+            elif peer_gap < self.budget_us:
+                self.reason = 4  # limited by the observed peer interval
+            else:
+                self.reason = 5  # limited by the configured TTFT budget
 
-        # A hold schedules one more decode step. Reserve the observed cost of
-        # that step before deciding whether there is room to keep waiting.
+        # Reserve the upper envelope of observed clean decode steps at this load.
+        # A preceding mixed batch can still occupy the async worker queue.
+        self.hold_reserve_us = self.decode_reserves.get(self.previous_decode_shape, 0)
         return (
-            self.decode_us > 0
-            and self.elapsed_us - self.hold_started_us + self.decode_us
-            <= self.hold_limit_us
+            self.hold_reserve_us > 0
+            and not any(sample.prefill_rows for sample in self.prefill_pipeline)
+            and now_ns + self.hold_reserve_us * 1000 < self.hold_deadline_ns
         )

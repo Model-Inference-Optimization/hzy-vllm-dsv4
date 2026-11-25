@@ -2593,7 +2593,11 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
         adaptive_budget = scheduler_config.dp_prefill_ttft_budget_ms
         self.dp_prefill_adaptive = (
-            None if adaptive_budget is None else AdaptivePrefillHold(adaptive_budget)
+            None
+            if adaptive_budget is None
+            else AdaptivePrefillHold(
+                adaptive_budget, vllm_config.max_concurrent_batches
+            )
         )
         self.dp_prefill_step_ns = 0
         align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
@@ -2605,25 +2609,28 @@ class DPEngineCoreProc(EngineCoreProc):
             or self.dp_prefill_adaptive is not None
             or bool(os.environ.get("V4FLASH_DP_PREFILL_TRACE_DIR"))
         )
-        self.dp_prefill_phase = PrefillAlignment()
+        self.dp_prefill_phase = PrefillAlignment(
+            vllm_config.parallel_config.data_parallel_size
+        )
         self.dp_prefill_trace: ExitStack | None = None
         self.dp_prefill_trace_file: TextIO | None = None
         self.dp_prefill_write: Callable[[Sequence[str | int]], object] | None = None
         parallel_config = vllm_config.parallel_config
         if self.dp_prefill_align and (
-            (
-                self.dp_prefill_adaptive is None
-                and parallel_config.data_parallel_size != 4
-            )
-            or parallel_config.enable_elastic_ep
+            parallel_config.enable_elastic_ep
             or parallel_config.enable_fault_tolerance
             or parallel_config.data_parallel_external_lb
             or self.prefill_schedule_interval != 1
         ):
             raise ValueError(
-                "DP prefill alignment requires fixed local DP and interval 1 "
-                "(DP4 for the fixed policy)"
+                "DP prefill alignment requires fixed local DP and interval 1"
             )
+        if (
+            self.dp_prefill_adaptive is not None
+            and parallel_config.data_parallel_size_local
+            != parallel_config.data_parallel_size
+        ):
+            raise ValueError("Adaptive DP prefill hold requires a shared host clock")
 
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.
@@ -2702,7 +2709,12 @@ class DPEngineCoreProc(EngineCoreProc):
                     "probe_ns",
                     "head_rows",
                     "hold_limit_us",
+                    "hold_reason",
                     "scheduled_prefill_rows",
+                    "hold_applied",
+                    "hold_deadline_ns",
+                    "hold_reserve_us",
+                    "admission_check_ns",
                 )
             )
 
@@ -2839,12 +2851,20 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.scheduler.dp_prefill_head_shape() if ready else (0, 0)
             )
             local_state.extend(
-                (elapsed_us, self.scheduler.dp_prefill_last_rows, rows, prior_context)
+                (
+                    elapsed_us,
+                    self.scheduler.dp_prefill_last_rows,
+                    rows,
+                    prior_context,
+                    self.scheduler.dp_prefill_decode_rows(),
+                    probe_start if self.dp_rank == 0 else 0,
+                )
             )
             rank_ready = [0] * self.dp_group.size()
             rank_ready[self.dp_group.rank()] = int(rows > 0)
             local_state.extend(rank_ready)
-        state = torch.tensor(local_state, dtype=torch.int32, device="cpu")
+        dtype = torch.int64 if adaptive is not None else torch.int32
+        state = torch.tensor(local_state, dtype=dtype, device="cpu")
         cpu_all_reduce_(
             state,
             self.dp_group,
@@ -2854,6 +2874,8 @@ class DPEngineCoreProc(EngineCoreProc):
         prefill_ranks, decode_ranks, continuing_ranks = shared[:3]
         head_rows = -1
         hold_limit_us = -1
+        hold_reason = 0
+        deadline_ns = 0
         if adaptive is None:
             hold, budget = self.dp_prefill_phase.advance(
                 prefill_ranks,
@@ -2865,18 +2887,27 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             enabled = self.dp_prefill_phase.enabled
         else:
-            elapsed_us, previous_rows, head_rows, prior_context = shared[3:7]
+            elapsed_us, previous_rows, head_rows, prior_context, decode_rows, now_ns = (
+                shared[3:9]
+            )
             hold = adaptive.advance(
                 (prefill_ranks, decode_ranks, continuing_ranks),
-                shared[7:],
+                shared[9:],
                 elapsed_us,
                 previous_rows,
                 (head_rows, prior_context),
+                decode_rows,
+                now_ns,
             )
             budget = 0
             enabled = adaptive.solo_rank is not None
             hold_limit_us = adaptive.hold_limit_us
-        self.scheduler.set_dp_prefill_policy(hold, budget)
+            hold_reason = adaptive.reason
+            deadline_ns = adaptive.hold_deadline_ns
+        reserve_us = adaptive.hold_reserve_us if adaptive is not None else 0
+        self.scheduler.set_dp_prefill_policy(
+            hold, budget, latest_start_ns=deadline_ns - reserve_us * 1000
+        )
         if not trace:
             return ()
         return (
@@ -2893,6 +2924,7 @@ class DPEngineCoreProc(EngineCoreProc):
             time.monotonic_ns() - probe_start,
             head_rows,
             hold_limit_us,
+            hold_reason,
         )
 
     def _should_throttle_prefills(self) -> bool:
@@ -2943,8 +2975,16 @@ class DPEngineCoreProc(EngineCoreProc):
             executed = self._process_engine_step()
             if observation:
                 assert self.dp_prefill_write is not None
+                adaptive = self.dp_prefill_adaptive
                 self.dp_prefill_write(
-                    (*observation, self.scheduler.dp_prefill_last_rows)
+                    (
+                        *observation,
+                        self.scheduler.dp_prefill_last_rows,
+                        int(self.scheduler.dp_prefill_deferred),
+                        adaptive.hold_deadline_ns if adaptive is not None else 0,
+                        adaptive.hold_reserve_us if adaptive is not None else 0,
+                        self.scheduler.dp_prefill_admission_check_ns,
+                    )
                 )
             self._maybe_publish_request_counts()
 
@@ -2990,7 +3030,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave += 1
                 self.step_counter = 0
                 if self.dp_prefill_align:
-                    self.dp_prefill_phase = PrefillAlignment()
+                    self.dp_prefill_phase = PrefillAlignment(self.dp_group.size())
                     if self.dp_prefill_adaptive is not None:
                         self.dp_prefill_adaptive.reset_wave()
                         self.dp_prefill_step_ns = 0

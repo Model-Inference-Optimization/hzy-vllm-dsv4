@@ -37,9 +37,13 @@ class PauseState(enum.IntEnum):
 
 class SchedulerInterface(ABC):
     dp_prefill_last_rows = 0
+    dp_prefill_deferred = False
+    dp_prefill_admission_check_ns = 0
 
-    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
-        """Set an optional DP prefill input-token cap."""
+    def set_dp_prefill_policy(
+        self, hold: bool, token_cap: int, *, latest_start_ns: int = 0
+    ) -> None:
+        """Set prefill deferral, its last safe start, and the token cap."""
         if hold or token_cap != 0:
             raise NotImplementedError
 
@@ -50,6 +54,10 @@ class SchedulerInterface(ABC):
     def dp_prefill_head_rows(self) -> int:
         """Estimate uncached rows of the next prefill without allocating KV."""
         return self.dp_prefill_head_shape()[0]
+
+    def dp_prefill_decode_rows(self) -> int:
+        """Estimate ready decode rows without mutating queues."""
+        return 0
 
     def dp_prefill_head_shape(self) -> tuple[int, int]:
         """Return uncached rows and prior context length for the next prefill."""

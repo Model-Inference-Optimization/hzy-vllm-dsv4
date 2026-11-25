@@ -393,6 +393,7 @@ class Scheduler(SchedulerInterface):
         # is disabled in this case.
         self.prefill_capacity_bound = False
         self.dp_prefill_hold = False
+        self.dp_prefill_hold_latest_start_ns = 0
         self.dp_prefill_token_cap = 0
         # The DP engine core drives this cadence from a counter shared across
         # ranks; an engine without one never throttles, so apply the interval
@@ -715,9 +716,14 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
+    def set_dp_prefill_policy(
+        self, hold: bool, token_cap: int, *, latest_start_ns: int = 0
+    ) -> None:
         self.dp_prefill_hold = hold
         self.dp_prefill_token_cap = token_cap
+        self.dp_prefill_hold_latest_start_ns = latest_start_ns
+        self.dp_prefill_deferred = False
+        self.dp_prefill_admission_check_ns = 0
 
     def dp_prefill_work_counts(self) -> tuple[int, int, int]:
         continuing = bool(self._inflight_prefills) or any(
@@ -731,6 +737,18 @@ class Scheduler(SchedulerInterface):
             for request in self.running
         )
         return int(prefill), int(decode), int(continuing)
+
+    def dp_prefill_decode_rows(self) -> int:
+        return sum(
+            max(
+                1,
+                request.num_tokens_with_spec
+                + request.num_output_placeholders
+                - request.num_computed_tokens,
+            )
+            for request in self.running
+            if not request.is_prefill_chunk and request.num_output_tokens > 0
+        )
 
     def dp_prefill_head_shape(self) -> tuple[int, int]:
         budget = self.scheduler_config.max_num_batched_tokens
@@ -1381,13 +1399,17 @@ class Scheduler(SchedulerInterface):
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
-                elif (defer_prefills or self.dp_prefill_hold) and (
-                    num_computed_tokens < request.num_tokens - 1
-                ):
-                    # DP prefill balancing: defer this step's local prefill
-                    # compute to a cadence-aligned step.
-                    break
                 else:
+                    if num_computed_tokens < request.num_tokens - 1:
+                        latest_start = self.dp_prefill_hold_latest_start_ns
+                        if latest_start and not self.dp_prefill_admission_check_ns:
+                            self.dp_prefill_admission_check_ns = time.monotonic_ns()
+                        self.dp_prefill_deferred = self.dp_prefill_hold and (
+                            not latest_start
+                            or self.dp_prefill_admission_check_ns < latest_start
+                        )
+                        if defer_prefills or self.dp_prefill_deferred:
+                            break
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
