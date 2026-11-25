@@ -28,8 +28,10 @@ class AdaptivePrefillHold:
         self.elapsed_us = 0
         self.previous_decode_shape = 0
         self.prefill_pipeline.clear()
-        self.hold_deadline_ns = 0
+        self.hold_elapsed_us = 0
         self.hold_reserve_us = 0
+        self.hold_active = False
+        self.hold_exhausted = False
         self.reason = 0
         self.pending_arrivals: dict[int, int] = {}
         self.previous_ready: set[int] = set()
@@ -86,9 +88,11 @@ class AdaptivePrefillHold:
         previous_prefill_rows: int,
         head_shape: tuple[int, int],
         decode_rows: int,
-        now_ns: int,
     ) -> bool:
         prefill_ranks, decode_ranks, continuing_ranks = counts
+        if self.hold_active:
+            self.hold_elapsed_us += elapsed_us
+        self.hold_active = False
         self.elapsed_us += elapsed_us
         self._observe_step(elapsed_us, previous_prefill_rows)
         self.previous_decode_shape = decode_rows.bit_length()
@@ -117,14 +121,17 @@ class AdaptivePrefillHold:
         if not eligible:
             self.solo_rank = None
             self.hold_limit_us = 0
-            self.hold_deadline_ns = 0
+            self.hold_elapsed_us = 0
             self.hold_reserve_us = 0
+            self.hold_exhausted = False
             self.reason = 0
             return False
 
         rank = next(iter(current_ready))
         if rank != self.solo_rank or previous_prefill_rows:
             self.solo_rank = rank
+            self.hold_elapsed_us = 0
+            self.hold_exhausted = False
             target = self._shape(*head_shape)
             cost = 0
             if self.solo_costs:
@@ -139,7 +146,6 @@ class AdaptivePrefillHold:
                 cost = self.solo_costs[closest] * 2 ** (target[0] - closest[0])
             peer_gap = self.peer_gap_us.get(rank, 0)
             self.hold_limit_us = int(min(self.budget_us, cost, peer_gap))
-            self.hold_deadline_ns = now_ns + self.hold_limit_us * 1000
             if not self.solo_costs or not self.decode_us:
                 self.reason = 1  # still learning step cost
             elif not peer_gap:
@@ -154,8 +160,16 @@ class AdaptivePrefillHold:
         # Reserve the upper envelope of observed clean decode steps at this load.
         # A preceding mixed batch can still occupy the async worker queue.
         self.hold_reserve_us = self.decode_reserves.get(self.previous_decode_shape, 0)
-        return (
-            self.hold_reserve_us > 0
+        hold = (
+            not self.hold_exhausted
+            and self.hold_reserve_us > 0
             and not any(sample.prefill_rows for sample in self.prefill_pipeline)
-            and now_ns + self.hold_reserve_us * 1000 < self.hold_deadline_ns
+            and self.hold_elapsed_us + self.hold_reserve_us <= self.hold_limit_us
         )
+        if (
+            self.hold_reserve_us > 0
+            and self.hold_elapsed_us + self.hold_reserve_us > self.hold_limit_us
+        ):
+            self.hold_exhausted = bool(self.hold_limit_us)
+        self.hold_active = hold
+        return hold

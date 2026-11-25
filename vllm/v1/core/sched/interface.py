@@ -38,12 +38,9 @@ class PauseState(enum.IntEnum):
 class SchedulerInterface(ABC):
     dp_prefill_last_rows = 0
     dp_prefill_deferred = False
-    dp_prefill_admission_check_ns = 0
 
-    def set_dp_prefill_policy(
-        self, hold: bool, token_cap: int, *, latest_start_ns: int = 0
-    ) -> None:
-        """Set prefill deferral, its last safe start, and the token cap."""
+    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
+        """Set the DP prefill deferral state and optional token cap."""
         if hold or token_cap != 0:
             raise NotImplementedError
 

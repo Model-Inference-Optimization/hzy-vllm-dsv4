@@ -1160,14 +1160,43 @@ def test_dp_prefill_head_shape_and_single_prompt_budget():
     assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 6144
 
 
-def test_dp_prefill_admission_rechecks_hold_deadline():
+def test_dp_prefill_admission_uses_shared_hold_decision():
     scheduler = create_scheduler(max_num_batched_tokens=8192)
     (request,) = create_requests(num_requests=1, num_tokens=1024)
     scheduler.add_request(request)
-    scheduler.set_dp_prefill_policy(True, 0, latest_start_ns=2**62)
+    scheduler.set_dp_prefill_policy(True, 0)
     assert request.request_id not in scheduler.schedule().num_scheduled_tokens
-    scheduler.set_dp_prefill_policy(True, 0, latest_start_ns=1)
+    scheduler.set_dp_prefill_policy(False, 0)
     assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 1024
+
+
+def test_adaptive_dp_hold_uses_synchronized_elapsed_budget():
+    from vllm.v1.core.sched.adaptive_prefill_hold import AdaptivePrefillHold
+
+    policies = [AdaptivePrefillHold(200, pipeline_depth=2) for _ in range(2)]
+
+    def advance(ready, elapsed_us, previous_rows=0):
+        shared = (
+            (sum(ready), 4, 0),
+            ready,
+            elapsed_us,
+            previous_rows,
+            (3500, 3000) if any(ready) else (0, 0),
+            4,
+        )
+        return [policy.advance(*shared) for policy in policies]
+
+    assert advance([0, 0, 0, 0], 38_000) == [False, False]
+    assert advance([0, 0, 0, 0], 38_000) == [False, False]
+    assert advance([1, 0, 0, 0], 38_000) == [False, False]
+    assert advance([1, 1, 0, 0], 330_000, 3500) == [False, False]
+    assert advance([1, 0, 0, 0], 38_000) == [False, False]
+    assert advance([1, 0, 0, 0], 38_000) == [True, True]
+    for _ in range(4):
+        assert advance([1, 0, 0, 0], 38_000) == [True, True]
+    assert advance([1, 0, 0, 0], 38_000) == [False, False]
+    assert policies[0].hold_exhausted
+    assert policies[0].hold_elapsed_us == policies[1].hold_elapsed_us
 
 
 def test_dp_prefill_cancel_clears_hold_and_empty_wave_resets_cap():

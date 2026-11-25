@@ -393,7 +393,6 @@ class Scheduler(SchedulerInterface):
         # is disabled in this case.
         self.prefill_capacity_bound = False
         self.dp_prefill_hold = False
-        self.dp_prefill_hold_latest_start_ns = 0
         self.dp_prefill_token_cap = 0
         # The DP engine core drives this cadence from a counter shared across
         # ranks; an engine without one never throttles, so apply the interval
@@ -716,14 +715,10 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def set_dp_prefill_policy(
-        self, hold: bool, token_cap: int, *, latest_start_ns: int = 0
-    ) -> None:
+    def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
         self.dp_prefill_hold = hold
         self.dp_prefill_token_cap = token_cap
-        self.dp_prefill_hold_latest_start_ns = latest_start_ns
         self.dp_prefill_deferred = False
-        self.dp_prefill_admission_check_ns = 0
 
     def dp_prefill_work_counts(self) -> tuple[int, int, int]:
         continuing = bool(self._inflight_prefills) or any(
@@ -1400,16 +1395,11 @@ class Scheduler(SchedulerInterface):
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
                 else:
-                    if num_computed_tokens < request.num_tokens - 1:
-                        latest_start = self.dp_prefill_hold_latest_start_ns
-                        if latest_start and not self.dp_prefill_admission_check_ns:
-                            self.dp_prefill_admission_check_ns = time.monotonic_ns()
-                        self.dp_prefill_deferred = self.dp_prefill_hold and (
-                            not latest_start
-                            or self.dp_prefill_admission_check_ns < latest_start
-                        )
-                        if defer_prefills or self.dp_prefill_deferred:
-                            break
+                    self.dp_prefill_deferred = self.dp_prefill_hold and (
+                        num_computed_tokens < request.num_tokens - 1
+                    )
+                    if defer_prefills or self.dp_prefill_deferred:
+                        break
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.

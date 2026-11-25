@@ -2712,9 +2712,8 @@ class DPEngineCoreProc(EngineCoreProc):
                     "hold_reason",
                     "scheduled_prefill_rows",
                     "hold_applied",
-                    "hold_deadline_ns",
+                    "hold_elapsed_us",
                     "hold_reserve_us",
-                    "admission_check_ns",
                 )
             )
 
@@ -2857,7 +2856,6 @@ class DPEngineCoreProc(EngineCoreProc):
                     rows,
                     prior_context,
                     self.scheduler.dp_prefill_decode_rows(),
-                    probe_start if self.dp_rank == 0 else 0,
                 )
             )
             rank_ready = [0] * self.dp_group.size()
@@ -2875,7 +2873,6 @@ class DPEngineCoreProc(EngineCoreProc):
         head_rows = -1
         hold_limit_us = -1
         hold_reason = 0
-        deadline_ns = 0
         if adaptive is None:
             hold, budget = self.dp_prefill_phase.advance(
                 prefill_ranks,
@@ -2887,27 +2884,22 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             enabled = self.dp_prefill_phase.enabled
         else:
-            elapsed_us, previous_rows, head_rows, prior_context, decode_rows, now_ns = (
-                shared[3:9]
-            )
+            elapsed_us, previous_rows, head_rows, prior_context, decode_rows = shared[
+                3:8
+            ]
             hold = adaptive.advance(
                 (prefill_ranks, decode_ranks, continuing_ranks),
-                shared[9:],
+                shared[8:],
                 elapsed_us,
                 previous_rows,
                 (head_rows, prior_context),
                 decode_rows,
-                now_ns,
             )
             budget = 0
             enabled = adaptive.solo_rank is not None
             hold_limit_us = adaptive.hold_limit_us
             hold_reason = adaptive.reason
-            deadline_ns = adaptive.hold_deadline_ns
-        reserve_us = adaptive.hold_reserve_us if adaptive is not None else 0
-        self.scheduler.set_dp_prefill_policy(
-            hold, budget, latest_start_ns=deadline_ns - reserve_us * 1000
-        )
+        self.scheduler.set_dp_prefill_policy(hold, budget)
         if not trace:
             return ()
         return (
@@ -2981,9 +2973,8 @@ class DPEngineCoreProc(EngineCoreProc):
                         *observation,
                         self.scheduler.dp_prefill_last_rows,
                         int(self.scheduler.dp_prefill_deferred),
-                        adaptive.hold_deadline_ns if adaptive is not None else 0,
+                        adaptive.hold_elapsed_us if adaptive is not None else 0,
                         adaptive.hold_reserve_us if adaptive is not None else 0,
-                        self.scheduler.dp_prefill_admission_check_ns,
                     )
                 )
             self._maybe_publish_request_counts()
