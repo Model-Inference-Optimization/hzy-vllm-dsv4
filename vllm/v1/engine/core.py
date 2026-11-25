@@ -74,6 +74,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.sched.adaptive_prefill_hold import AdaptivePrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.prefill_alignment import PrefillAlignment
@@ -2590,29 +2591,38 @@ class DPEngineCoreProc(EngineCoreProc):
         scheduler_config = vllm_config.scheduler_config
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        adaptive_budget = scheduler_config.dp_prefill_ttft_budget_ms
+        self.dp_prefill_adaptive = (
+            None if adaptive_budget is None else AdaptivePrefillHold(adaptive_budget)
+        )
+        self.dp_prefill_step_ns = 0
         align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
         self.dp_prefill_hold = align and scheduler_config.dp_prefill_hold
         self.dp_prefill_cap = align and scheduler_config.dp_prefill_cap
         self.dp_prefill_align = (
             self.dp_prefill_hold
             or self.dp_prefill_cap
+            or self.dp_prefill_adaptive is not None
             or bool(os.environ.get("V4FLASH_DP_PREFILL_TRACE_DIR"))
         )
-        self.dp_prefill_variable = os.environ.get("V4FLASH_DP_PREFILL_VARIABLE") == "1"
         self.dp_prefill_phase = PrefillAlignment()
         self.dp_prefill_trace: ExitStack | None = None
         self.dp_prefill_trace_file: TextIO | None = None
         self.dp_prefill_write: Callable[[Sequence[str | int]], object] | None = None
         parallel_config = vllm_config.parallel_config
         if self.dp_prefill_align and (
-            parallel_config.data_parallel_size != 4
+            (
+                self.dp_prefill_adaptive is None
+                and parallel_config.data_parallel_size != 4
+            )
             or parallel_config.enable_elastic_ep
             or parallel_config.enable_fault_tolerance
             or parallel_config.data_parallel_external_lb
             or self.prefill_schedule_interval != 1
         ):
             raise ValueError(
-                "DP prefill alignment requires fixed local DP4 and interval 1"
+                "DP prefill alignment requires fixed local DP and interval 1 "
+                "(DP4 for the fixed policy)"
             )
 
         # Counts forward-passes of the model so that we can synchronize
@@ -2691,6 +2701,7 @@ class DPEngineCoreProc(EngineCoreProc):
                     "cap",
                     "probe_ns",
                     "head_rows",
+                    "hold_limit_us",
                     "scheduled_prefill_rows",
                 )
             )
@@ -2813,31 +2824,58 @@ class DPEngineCoreProc(EngineCoreProc):
         import torch
 
         trace = self.dp_prefill_trace is not None
-        probe_start = time.monotonic_ns() if trace else 0
+        adaptive = self.dp_prefill_adaptive
+        probe_start = time.monotonic_ns() if trace or adaptive is not None else 0
         counts = self.scheduler.dp_prefill_work_counts()
-        state = torch.tensor(counts, dtype=torch.int32, device="cpu")
+        local_state = list(counts)
+        if adaptive is not None:
+            elapsed_us = 0
+            if self.dp_rank == 0:
+                if self.dp_prefill_step_ns:
+                    elapsed_us = (probe_start - self.dp_prefill_step_ns) // 1000
+                self.dp_prefill_step_ns = probe_start
+            ready = counts[0] and not counts[2]
+            rows, prior_context = (
+                self.scheduler.dp_prefill_head_shape() if ready else (0, 0)
+            )
+            local_state.extend(
+                (elapsed_us, self.scheduler.dp_prefill_last_rows, rows, prior_context)
+            )
+            rank_ready = [0] * self.dp_group.size()
+            rank_ready[self.dp_group.rank()] = int(rows > 0)
+            local_state.extend(rank_ready)
+        state = torch.tensor(local_state, dtype=torch.int32, device="cpu")
         cpu_all_reduce_(
             state,
             self.dp_group,
             timeout=self.vllm_config.parallel_config.cpu_distributed_timeout,
         )
-        prefill_ranks, decode_ranks, continuing_ranks = state.tolist()
-        head_rows = None
-        if self.dp_prefill_variable:
-            head_rows = (
-                self.scheduler.dp_prefill_head_rows()
-                if self.dp_prefill_phase.enabled and counts[0]
-                else 0
+        shared = state.tolist()
+        prefill_ranks, decode_ranks, continuing_ranks = shared[:3]
+        head_rows = -1
+        hold_limit_us = -1
+        if adaptive is None:
+            hold, budget = self.dp_prefill_phase.advance(
+                prefill_ranks,
+                decode_ranks,
+                continuing_ranks,
+                time.monotonic(),
+                hold_enabled=self.dp_prefill_hold,
+                cap_enabled=self.dp_prefill_cap,
             )
-        hold, budget = self.dp_prefill_phase.advance(
-            prefill_ranks,
-            decode_ranks,
-            continuing_ranks,
-            time.monotonic(),
-            head_rows=head_rows,
-            hold_enabled=self.dp_prefill_hold,
-            cap_enabled=self.dp_prefill_cap,
-        )
+            enabled = self.dp_prefill_phase.enabled
+        else:
+            elapsed_us, previous_rows, head_rows, prior_context = shared[3:7]
+            hold = adaptive.advance(
+                (prefill_ranks, decode_ranks, continuing_ranks),
+                shared[7:],
+                elapsed_us,
+                previous_rows,
+                (head_rows, prior_context),
+            )
+            budget = 0
+            enabled = adaptive.solo_rank is not None
+            hold_limit_us = adaptive.hold_limit_us
         self.scheduler.set_dp_prefill_policy(hold, budget)
         if not trace:
             return ()
@@ -2849,11 +2887,12 @@ class DPEngineCoreProc(EngineCoreProc):
             decode_ranks,
             continuing_ranks,
             *counts,
-            int(self.dp_prefill_phase.enabled),
+            int(enabled),
             int(hold and bool(counts[0])),
             budget,
             time.monotonic_ns() - probe_start,
-            head_rows if head_rows is not None else -1,
+            head_rows,
+            hold_limit_us,
         )
 
     def _should_throttle_prefills(self) -> bool:
@@ -2899,7 +2938,7 @@ class DPEngineCoreProc(EngineCoreProc):
             observation: tuple[int, ...] = ()
             if self.dp_prefill_align and self.step_counter > 0:
                 observation = self._prepare_dp_prefill_alignment()
-            if observation:
+            if observation or self.dp_prefill_adaptive is not None:
                 self.scheduler.dp_prefill_last_rows = 0
             executed = self._process_engine_step()
             if observation:
@@ -2952,6 +2991,9 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.step_counter = 0
                 if self.dp_prefill_align:
                     self.dp_prefill_phase = PrefillAlignment()
+                    if self.dp_prefill_adaptive is not None:
+                        self.dp_prefill_adaptive.reset_wave()
+                        self.dp_prefill_step_ns = 0
                     self.scheduler.set_dp_prefill_policy(False, 0)
                     if self.dp_prefill_trace_file is not None:
                         self.dp_prefill_trace_file.flush()

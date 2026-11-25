@@ -49,7 +49,11 @@ class SchedulerInterface(ABC):
 
     def dp_prefill_head_rows(self) -> int:
         """Estimate uncached rows of the next prefill without allocating KV."""
-        return 0
+        return self.dp_prefill_head_shape()[0]
+
+    def dp_prefill_head_shape(self) -> tuple[int, int]:
+        """Return uncached rows and prior context length for the next prefill."""
+        return 0, 0
 
     @abstractmethod
     def __init__(

@@ -732,23 +732,22 @@ class Scheduler(SchedulerInterface):
         )
         return int(prefill), int(decode), int(continuing)
 
-    def dp_prefill_head_rows(self) -> int:
+    def dp_prefill_head_shape(self) -> tuple[int, int]:
         budget = self.scheduler_config.max_num_batched_tokens
         for request in self.running:
             if request.is_prefill_chunk:
-                return min(
-                    budget, max(0, request.num_tokens - request.num_computed_tokens)
-                )
+                computed = request.num_computed_tokens
+                return min(budget, max(0, request.num_tokens - computed)), computed
         queue = self.kv_holding_waiting or self._next_waiting_queue(take_async_kv=True)
         if not queue:
-            return 0
+            return 0, 0
         request = queue.peek_request()
         if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
-            return 0
+            return 0, 0
         computed = request.num_computed_tokens
         if computed == 0:
             computed = self.kv_cache_manager.get_num_cached_tokens(request)
-        return min(budget, max(0, request.num_tokens - computed))
+        return min(budget, max(0, request.num_tokens - computed)), computed
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1

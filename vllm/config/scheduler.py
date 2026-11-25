@@ -226,6 +226,11 @@ class SchedulerConfig:
     dp_prefill_cap: bool = True
     """Apply the fixed DP prefill budget after coordination arms."""
 
+    dp_prefill_ttft_budget_ms: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+    """Maximum added queue time for adaptive solo prefill hold, in milliseconds."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -333,6 +338,7 @@ class SchedulerConfig:
             "prefill_schedule_interval",
             "dp_prefill_hold",
             "dp_prefill_cap",
+            "dp_prefill_ttft_budget_ms",
             "async_scheduling",
             "stream_interval",
         }
@@ -345,6 +351,10 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+        if self.dp_prefill_ttft_budget_ms is not None and (
+            not self.dp_prefill_hold or self.dp_prefill_cap
+        ):
+            raise ValueError("Adaptive DP prefill hold requires hold on and cap off.")
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
             self.disable_chunked_mm_input = True
