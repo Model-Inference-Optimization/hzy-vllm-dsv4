@@ -1395,11 +1395,10 @@ class Scheduler(SchedulerInterface):
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
                 else:
-                    self.dp_prefill_deferred = self.dp_prefill_hold and (
-                        num_computed_tokens < request.num_tokens - 1
-                    )
-                    if defer_prefills or self.dp_prefill_deferred:
-                        break
+                    if num_computed_tokens < request.num_tokens - 1:
+                        self.dp_prefill_deferred = self.dp_prefill_hold
+                        if defer_prefills or self.dp_prefill_deferred:
+                            break
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.

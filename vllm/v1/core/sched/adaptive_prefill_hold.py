@@ -4,6 +4,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from statistics import median
 
 
 @dataclass
@@ -39,6 +40,8 @@ class AdaptivePrefillHold:
         self.previous_full_decode = False
         self.solo_rank: int | None = None
         self.hold_limit_us = 0
+        self.hold_cost_us = 0
+        self.hold_cost_floor_us = 0
 
     @staticmethod
     def _shape(rows: int, context: int) -> tuple[int, int]:
@@ -121,6 +124,8 @@ class AdaptivePrefillHold:
         if not eligible:
             self.solo_rank = None
             self.hold_limit_us = 0
+            self.hold_cost_us = 0
+            self.hold_cost_floor_us = 0
             self.hold_elapsed_us = 0
             self.hold_reserve_us = 0
             self.hold_exhausted = False
@@ -145,6 +150,10 @@ class AdaptivePrefillHold:
                 )
                 cost = self.solo_costs[closest] * 2 ** (target[0] - closest[0])
             peer_gap = self.peer_gap_us.get(rank, 0)
+            self.hold_cost_us = int(cost)
+            self.hold_cost_floor_us = (
+                int(median(self.solo_costs.values())) if (self.solo_costs) else 0
+            )
             self.hold_limit_us = int(min(self.budget_us, cost, peer_gap))
             if not self.solo_costs or not self.decode_us:
                 self.reason = 1  # still learning step cost
@@ -156,6 +165,9 @@ class AdaptivePrefillHold:
                 self.reason = 4  # limited by the observed peer interval
             else:
                 self.reason = 5  # limited by the configured TTFT budget
+            if self.hold_limit_us and self.hold_cost_us < self.hold_cost_floor_us:
+                self.hold_limit_us = 0
+                self.reason = 6  # spare the cheaper solo prefills
 
         # Reserve the upper envelope of observed clean decode steps at this load.
         # A preceding mixed batch can still occupy the async worker queue.

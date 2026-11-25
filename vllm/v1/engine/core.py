@@ -2714,6 +2714,8 @@ class DPEngineCoreProc(EngineCoreProc):
                     "hold_applied",
                     "hold_elapsed_us",
                     "hold_reserve_us",
+                    "hold_cost_us",
+                    "hold_cost_floor_us",
                 )
             )
 
@@ -2975,6 +2977,8 @@ class DPEngineCoreProc(EngineCoreProc):
                         int(self.scheduler.dp_prefill_deferred),
                         adaptive.hold_elapsed_us if adaptive is not None else 0,
                         adaptive.hold_reserve_us if adaptive is not None else 0,
+                        adaptive.hold_cost_us if adaptive is not None else 0,
+                        adaptive.hold_cost_floor_us if adaptive is not None else 0,
                     )
                 )
             self._maybe_publish_request_counts()
