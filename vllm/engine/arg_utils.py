@@ -719,6 +719,7 @@ class EngineArgs:
     dp_prefill_hold: bool = SchedulerConfig.dp_prefill_hold
     dp_prefill_cap: bool = SchedulerConfig.dp_prefill_cap
     dp_prefill_ttft_budget_ms: float | None = SchedulerConfig.dp_prefill_ttft_budget_ms
+    dp_prefill_min_hold_rows: int = SchedulerConfig.dp_prefill_min_hold_rows
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1840,6 +1841,10 @@ class EngineArgs:
             **scheduler_kwargs["dp_prefill_ttft_budget_ms"],
         )
         scheduler_group.add_argument(
+            "--dp-prefill-min-hold-rows",
+            **scheduler_kwargs["dp_prefill_min_hold_rows"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
@@ -2728,6 +2733,7 @@ class EngineArgs:
             dp_prefill_hold=self.dp_prefill_hold,
             dp_prefill_cap=self.dp_prefill_cap,
             dp_prefill_ttft_budget_ms=self.dp_prefill_ttft_budget_ms,
+            dp_prefill_min_hold_rows=self.dp_prefill_min_hold_rows,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
