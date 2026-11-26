@@ -123,22 +123,10 @@ Branches identify development lines. Adopted snapshots use `adopted-<date>[-topi
 
 | Adopted tag | Code snapshot | Runtime |
 | --- | --- | --- |
-| `adopted-2026-11-22-heartbeat` | `b29e8fa59` | `~/runtimes/vllm034-checkpoint-heartbeat-b29e8fa59-20261122` |
+| `adopted-2026-11-26-adaptive-prefill` | `636aec952`, current | `~/runtimes/vllm034-dp-prefill-sync-max-elapsed-636aec952-20261126` |
+| `adopted-2026-11-22-heartbeat` | `b29e8fa59`, first rollback | `~/runtimes/vllm034-d8c1375cc-20261123` (built from `d8c1375cc`) |
 | `adopted-2026-11-21-fixed-prefill` | `40b2e9dae`, rollback | `~/runtimes/vllm034-fixed-prefill-40b2e9dae-20261121` |
 | `adopted-2026-11-21` | `f2c2cb6ee`, earlier 0.34 rollback | `~/runtimes/vllm034-checkpoint-f2c2cb6ee-20261119` |
 | `adopted-2026-11-18` | `c63bc4c73`, 0.32 rollback | `~/2026-11-17-uneven-lifetime-event/runtime-uneven-shared-lifetime-event-return` |
 
-The currently deployed runtime is `~/runtimes/vllm034-d8c1375cc-20261123`, built from `d8c1375cc`. Relative to `adopted-2026-11-22-heartbeat`, the build only relocates runtime code and fixes snapshot nonce retention, preserving service behavior. See the [runtime adoption and rollback report](../dsv4flash-lab/experiments/reports/2026-11-23-运行时归位.md).
-
-The adopted service keeps fixed DP prefill coordination enabled. Variable coordination and per-step CSV tracing remain disabled. The configuration and rollback line are recorded in the [lab STATE](../dsv4flash-lab/experiments/STATE.md). The fixed-prefill parent runtime has a [per-file provenance audit](../dsv4flash-lab/experiments/reports/2026-11-22-采用runtime溯源.md). The heartbeat runtime derives from that overlay and changes the ordered checkpoint publisher hook and engine progress polling, as recorded in the [runtime build manifest](../dsv4flash-lab/experiments/derived/20261122-hb-d91fa75/runtime-build.json).
-
-| Historical branch name | Current reference |
-| --- | --- |
-| `dsv4-opt` | `dsv4-0.32` |
-| `dsv4-v034-adapt-20261119`, the former 0.34 exploration line | `archive/0.34-exploration-20261121` at `2565a9999`, including closed prototypes and fixed-prefill development originals |
-| `dsv4-0.34-adopted` | Deleted. Its adopted snapshot is `adopted-2026-11-21-fixed-prefill`. |
-| `dsv4-0.34-checkpoint-heartbeat`, later `exp/cache-checkpoint-heartbeat` | Deleted after adoption. Its snapshot is `adopted-2026-11-22-heartbeat`. |
-| `dsv4-0.34-fixed-prefill-candidate` | Deleted after the verified test patch was integrated. Source commit `2b9b17151` is preserved by `archive/0.34-fixed-prefill-test-source` and integrated as `fdc1b9ccd`. |
-| `dsv4-0.34-kv-diagnostic` | `archive/0.34-kv-diagnostic` at `25ef0ed0a` |
-
-The KV sizing, allocator replay and SM120 workspace work is documented in the [KV capacity and steady-state report](../dsv4flash-lab/experiments/reports/2026-11-19-vLLM034-KV容量与稳态.md). Its overlays were generated from `d17df001b` and `25ef0ed0a` using the lab's `scripts/runtime/kv_diagnostic.py`.
+The adopted service uses adaptive DP prefill hold with a 400 ms TTFT budget and a 1024-row minimum for the head request. The per-step prefill cap and per-step CSV tracing are disabled. The heartbeat rollback uses its original configuration and runtime. See the [adopted configuration and rollback order](../dsv4flash-lab/experiments/STATE.md#当前有效-runtime).
