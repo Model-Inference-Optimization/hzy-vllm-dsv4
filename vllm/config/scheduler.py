@@ -221,17 +221,19 @@ class SchedulerConfig:
     steps to finish prefilling."""
 
     dp_prefill_hold: bool = True
-    """Allow fixed DP prefill coordination to defer a solo new prefill."""
+    """Allow DP prefill coordination to defer a solo new prefill."""
 
-    dp_prefill_cap: bool = True
+    dp_prefill_cap: bool = False
     """Apply the fixed DP prefill budget after coordination arms."""
 
     dp_prefill_ttft_budget_ms: float | None = Field(
-        default=None, ge=0, allow_inf_nan=False
+        default=400.0, ge=0, allow_inf_nan=False
     )
-    """Maximum added queue time for adaptive solo prefill hold, in milliseconds."""
+    """Maximum added queue time for adaptive solo prefill hold, in milliseconds.
+    Set to None to disable adaptive hold and use the fixed-policy switches.
+    """
 
-    dp_prefill_min_hold_rows: int = Field(default=0, ge=0)
+    dp_prefill_min_hold_rows: int = Field(default=1024, ge=0)
     """Minimum pending prefill rows required before adaptive hold may wait."""
 
     cache_aware_admission_window: int = Field(default=0, ge=0)

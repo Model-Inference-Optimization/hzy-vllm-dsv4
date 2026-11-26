@@ -2589,50 +2589,49 @@ class DPEngineCoreProc(EngineCoreProc):
         )
 
         scheduler_config = vllm_config.scheduler_config
+        parallel_config = vllm_config.parallel_config
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
-        self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        self.dp_sync_interval = parallel_config.dp_sync_interval
+        supports_alignment = (
+            not parallel_config.enable_elastic_ep
+            and not parallel_config.enable_fault_tolerance
+            and not parallel_config.data_parallel_external_lb
+            and self.prefill_schedule_interval == 1
+        )
         adaptive_budget = scheduler_config.dp_prefill_ttft_budget_ms
-        self.dp_prefill_adaptive = (
-            None
-            if adaptive_budget is None
-            else AdaptivePrefillHold(
+        self.dp_prefill_adaptive: AdaptivePrefillHold | None = None
+        if (
+            adaptive_budget is not None
+            and supports_alignment
+            and parallel_config.data_parallel_size_local
+            == parallel_config.data_parallel_size
+        ):
+            self.dp_prefill_adaptive = AdaptivePrefillHold(
                 adaptive_budget,
                 vllm_config.max_concurrent_batches,
                 scheduler_config.dp_prefill_min_hold_rows,
             )
-        )
         self.dp_prefill_step_ns = 0
-        align = os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
-        self.dp_prefill_hold = align and scheduler_config.dp_prefill_hold
-        self.dp_prefill_cap = align and scheduler_config.dp_prefill_cap
+        fixed_alignment = (
+            adaptive_budget is None
+            and os.environ.get("V4FLASH_DP_PREFILL_ALIGN", "0") == "1"
+        )
+        self.dp_prefill_hold = fixed_alignment and scheduler_config.dp_prefill_hold
+        self.dp_prefill_cap = fixed_alignment and scheduler_config.dp_prefill_cap
         self.dp_prefill_align = (
             self.dp_prefill_hold
             or self.dp_prefill_cap
             or self.dp_prefill_adaptive is not None
             or bool(os.environ.get("V4FLASH_DP_PREFILL_TRACE_DIR"))
         )
-        self.dp_prefill_phase = PrefillAlignment(
-            vllm_config.parallel_config.data_parallel_size
-        )
+        self.dp_prefill_phase = PrefillAlignment(parallel_config.data_parallel_size)
         self.dp_prefill_trace: ExitStack | None = None
         self.dp_prefill_trace_file: TextIO | None = None
         self.dp_prefill_write: Callable[[Sequence[str | int]], object] | None = None
-        parallel_config = vllm_config.parallel_config
-        if self.dp_prefill_align and (
-            parallel_config.enable_elastic_ep
-            or parallel_config.enable_fault_tolerance
-            or parallel_config.data_parallel_external_lb
-            or self.prefill_schedule_interval != 1
-        ):
+        if self.dp_prefill_align and not supports_alignment:
             raise ValueError(
                 "DP prefill alignment requires fixed local DP and interval 1"
             )
-        if (
-            self.dp_prefill_adaptive is not None
-            and parallel_config.data_parallel_size_local
-            != parallel_config.data_parallel_size
-        ):
-            raise ValueError("Adaptive DP prefill hold requires a shared host clock")
 
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.

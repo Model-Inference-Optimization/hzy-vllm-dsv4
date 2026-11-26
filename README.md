@@ -129,4 +129,6 @@ Branches identify development lines. Adopted snapshots use `adopted-<date>[-topi
 | `adopted-2026-11-21` | `f2c2cb6ee`, earlier 0.34 rollback | `~/runtimes/vllm034-checkpoint-f2c2cb6ee-20261119` |
 | `adopted-2026-11-18` | `c63bc4c73`, 0.32 rollback | `~/2026-11-17-uneven-lifetime-event/runtime-uneven-shared-lifetime-event-return` |
 
-The adopted service uses adaptive DP prefill hold with a 400 ms TTFT budget and a 1024-row minimum for the head request. The per-step prefill cap and per-step CSV tracing are disabled. The heartbeat rollback uses its original configuration and runtime. See the [adopted configuration and rollback order](../dsv4flash-lab/experiments/STATE.md#当前有效-runtime).
+Adaptive DP prefill hold is enabled by default for single-host MoE DP with fixed ranks, internal load balancing, fault tolerance off, and a prefill scheduling interval of 1. The defaults are a 400 ms TTFT budget, a 1024-row minimum for the head request, and per-step prefill cap off. The `--dp-prefill-*` options override these settings. Pass `--dp-prefill-ttft-budget-ms None` to disable adaptive hold. `V4FLASH_DP_PREFILL_ALIGN` enables the legacy fixed policy when the adaptive budget is unset. Per-step CSV tracing is opt-in.
+
+The heartbeat rollback uses its original configuration and runtime. See the [adopted configuration and rollback order](../dsv4flash-lab/experiments/STATE.md#当前有效-runtime).
