@@ -342,9 +342,10 @@ def register_result(coordinator, block_hashes, result):
 def admitted(coordinator, request_id, local_tokens, external_tokens):
     state = state_for(coordinator)
     if state is not None:
-        if external_tokens:
-            raise RuntimeError("Soft checkpoint candidate excludes external KV loads")
-        state.requests[request_id] = local_tokens > 0
+        # External blocks become eligible for local proof after the connector
+        # finishes loading them. Suppress cold-prefill registration for this
+        # admission, as for an existing local hit.
+        state.requests[request_id] = local_tokens > 0 or external_tokens > 0
 
 
 def finished(coordinator, request_id, event):
