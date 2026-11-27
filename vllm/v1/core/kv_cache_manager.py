@@ -9,7 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core import cache_checkpoint_hooks
+from vllm.v1.core import cache_checkpoint_hooks, kv_soft_checkpoint
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -816,6 +816,17 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+
+    def cache_restored_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        """Cache a successful async restore and verify its local checkpoint."""
+        self.cache_blocks(request, num_computed_tokens)
+        if (
+            num_computed_tokens > 0
+            and self.prefix_cache_lookup_enabled(request)
+            and kv_soft_checkpoint.state_for(self.coordinator) is not None
+        ):
+            boundary = request.get_max_cache_hit_length(num_computed_tokens)
+            cache_checkpoint_hooks.lookup(self.coordinator, request, boundary)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
