@@ -35,12 +35,13 @@ class AdaptivePrefillHold:
         self.prefill_pipeline.clear()
         self.hold_elapsed_us = 0
         self.hold_reserve_us = 0
-        self.hold_active = False
+        self.last_hold_charge_step: tuple[int, int] | None = None
         self.hold_exhausted = False
         self.reason = 0
         self.previous_solo_shape = (0, 0)
         self.previous_full_decode = False
         self.solo_rank: int | None = None
+        self.head_seq = 0
         self.hold_limit_us = 0
         self.hold_cost_us = 0
 
@@ -87,23 +88,24 @@ class AdaptivePrefillHold:
     def advance(
         self,
         counts: tuple[int, int, int],
-        ready: list[int],
+        head_seqs: list[int],
         elapsed_by_rank_us: tuple[int, ...],
         previous_prefill_rows: int,
         head_shape: tuple[int, int],
         decode_rows: int,
+        *,
+        step: tuple[int, int],
+        previous_hold_seq: int = 0,
+        previous_hold_reserve_us: int = 0,
     ) -> bool:
         elapsed_us = max(elapsed_by_rank_us)
         prefill_ranks, decode_ranks, continuing_ranks = counts
-        if self.hold_active:
-            self.hold_elapsed_us += elapsed_us
-        self.hold_active = False
         self.elapsed_us += elapsed_us
         self._observe_step(elapsed_us, previous_prefill_rows)
         self.previous_decode_shape = decode_rows.bit_length()
 
-        current_ready = {rank for rank, value in enumerate(ready) if value}
-        self.previous_full_decode = decode_ranks == len(ready)
+        current_ready = [rank for rank, seq in enumerate(head_seqs) if seq]
+        self.previous_full_decode = decode_ranks == len(head_seqs)
         solo_observed = (
             self.previous_full_decode
             and prefill_ranks == 1
@@ -116,6 +118,7 @@ class AdaptivePrefillHold:
 
         if not eligible:
             self.solo_rank = None
+            self.head_seq = 0
             self.hold_limit_us = 0
             self.hold_cost_us = 0
             self.hold_elapsed_us = 0
@@ -124,9 +127,11 @@ class AdaptivePrefillHold:
             self.reason = 0
             return False
 
-        rank = next(iter(current_ready))
-        if rank != self.solo_rank or previous_prefill_rows:
+        (rank,) = current_ready
+        head_seq = head_seqs[rank]
+        if rank != self.solo_rank or head_seq != self.head_seq:
             self.solo_rank = rank
+            self.head_seq = head_seq
             self.hold_elapsed_us = 0
             self.hold_exhausted = False
             target = self._shape(*head_shape)
@@ -149,14 +154,20 @@ class AdaptivePrefillHold:
                 self.reason = 3  # limited by modeled GPU time saved
             else:
                 self.reason = 5  # limited by the configured TTFT budget
+        elif (
+            previous_hold_seq == head_seq
+            and previous_hold_reserve_us > 0
+            and step != self.last_hold_charge_step
+        ):
+            # Work already queued before the hold costs both choices the same.
+            self.hold_elapsed_us += previous_hold_reserve_us
+            self.last_hold_charge_step = step
 
         # Reserve the upper envelope of observed clean decode steps at this load.
-        # A preceding mixed batch can still occupy the async worker queue.
         self.hold_reserve_us = self.decode_reserves.get(self.previous_decode_shape, 0)
         hold = (
             not self.hold_exhausted
             and self.hold_reserve_us > 0
-            and not any(sample.prefill_rows for sample in self.prefill_pipeline)
             and self.hold_elapsed_us + self.hold_reserve_us <= self.hold_limit_us
         )
         if (
@@ -164,5 +175,4 @@ class AdaptivePrefillHold:
             and self.hold_elapsed_us + self.hold_reserve_us > self.hold_limit_us
         ):
             self.hold_exhausted = bool(self.hold_limit_us)
-        self.hold_active = hold
         return hold

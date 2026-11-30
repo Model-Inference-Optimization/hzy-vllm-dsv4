@@ -1166,39 +1166,57 @@ def test_dp_prefill_admission_uses_shared_hold_decision():
     scheduler.add_request(request)
     scheduler.set_dp_prefill_policy(True, 0)
     assert request.request_id not in scheduler.schedule().num_scheduled_tokens
+    assert scheduler.dp_prefill_held_head_seq == 0
     scheduler.set_dp_prefill_policy(False, 0)
     assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 1024
 
 
-def test_adaptive_dp_hold_uses_synchronized_elapsed_budget():
+def test_adaptive_dp_hold_charges_inserted_decode_behind_mixed_batch():
     from vllm.v1.core.sched.adaptive_prefill_hold import AdaptivePrefillHold
 
     policies = [AdaptivePrefillHold(200, pipeline_depth=2) for _ in range(2)]
 
-    def advance(ready, elapsed_by_rank_us, previous_rows=0):
+    def advance(step, heads, elapsed_by_rank_us, previous_rows=0, held_seq=0):
         shared = (
-            (sum(ready), 4, 0),
-            ready,
+            (sum(bool(head) for head in heads), 4, 0),
+            heads,
             elapsed_by_rank_us,
             previous_rows,
-            (3500, 3000) if any(ready) else (0, 0),
+            (3500, 3000) if any(heads) else (0, 0),
             4,
         )
-        return [policy.advance(*shared) for policy in policies]
+        return [
+            policy.advance(
+                *shared,
+                step=(0, step),
+                previous_hold_seq=held_seq,
+                previous_hold_reserve_us=38_000 if held_seq else 0,
+            )
+            for policy in policies
+        ]
 
+    idle = [0, 0, 0, 0]
+    solo = [1, 0, 0, 0]
     decode_elapsed = (38_000,) * 4
-    assert advance([0, 0, 0, 0], decode_elapsed) == [False, False]
-    assert advance([0, 0, 0, 0], decode_elapsed) == [False, False]
-    assert advance([1, 0, 0, 0], decode_elapsed) == [False, False]
-    assert advance([1, 1, 0, 0], (330_000,) * 4, 3500) == [False, False]
-    assert advance([1, 0, 0, 0], decode_elapsed) == [False, False]
-    assert advance([1, 0, 0, 0], decode_elapsed) == [True, True]
-    for _ in range(2):
-        assert advance([1, 0, 0, 0], decode_elapsed) == [True, True]
-    assert advance([1, 0, 0, 0], (38_000, 42_000, 38_000, 38_000)) == [True, True]
-    assert advance([1, 0, 0, 0], (38_000, 50_000, 38_000, 38_000)) == [False, False]
-    assert policies[0].hold_exhausted
-    assert policies[0].hold_elapsed_us == policies[1].hold_elapsed_us
+    assert advance(1, idle, decode_elapsed) == [False, False]
+    assert advance(2, idle, decode_elapsed) == [False, False]
+    assert advance(3, solo, decode_elapsed) == [False, False]
+    assert advance(4, idle, (330_000,) * 4, 3500) == [False, False]
+    assert advance(5, idle, decode_elapsed) == [False, False]
+    assert advance(6, solo, decode_elapsed, 3500) == [True, True]
+    long_elapsed = (38_000, 330_000, 38_000, 38_000)
+    assert advance(7, solo, long_elapsed, held_seq=1) == [True, True]
+    assert advance(7, solo, (0,) * 4, held_seq=1) == [True, True]
+    assert [policy.hold_elapsed_us for policy in policies] == [38_000] * 2
+    assert advance(8, solo, decode_elapsed, 3500, held_seq=1) == [True, True]
+    assert advance(9, solo, long_elapsed, held_seq=2) == [True, True]
+    assert [policy.hold_elapsed_us for policy in policies] == [76_000] * 2
+    assert advance(10, solo, decode_elapsed, held_seq=1) == [True, True]
+    assert advance(11, solo, decode_elapsed, held_seq=1) == [True, True]
+    assert advance(12, solo, decode_elapsed, held_seq=1) == [False, False]
+    assert all(policy.hold_exhausted for policy in policies)
+    assert advance(13, [2, 0, 0, 0], decode_elapsed, held_seq=1) == [True, True]
+    assert [policy.hold_elapsed_us for policy in policies] == [0, 0]
 
 
 def test_adaptive_dp_hold_skips_heads_below_configured_rows():
@@ -1211,12 +1229,89 @@ def test_adaptive_dp_hold_skips_heads_below_configured_rows():
 
     def advance(head_rows):
         return policy.advance(
-            (1, 4, 0), [1, 0, 0, 0], (38_000,) * 4, 0, (head_rows, 4096), 4
+            (1, 4, 0),
+            [1, 0, 0, 0],
+            (38_000,) * 4,
+            0,
+            (head_rows, 4096),
+            4,
+            step=(0, head_rows),
         )
 
     assert not advance(512)
     assert not advance(768)
     assert advance(2048)
+
+
+def test_dp_prefill_votes_only_after_async_kv_receipt():
+    scheduler = create_scheduler(use_kv_connector=mock_kv(32, is_async=True))
+    (request,) = create_requests(num_requests=1, num_tokens=64)
+    scheduler.add_request(request)
+    scheduler.set_dp_prefill_policy(True, 0)
+    loading = scheduler.schedule()
+    assert loading.total_num_scheduled_tokens == 0
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.dp_prefill_work_counts() == (0, 0, 0)
+    assert scheduler.dp_prefill_head_shape() == (0, 0)
+
+    scheduler.update_from_output(
+        loading,
+        dataclasses.replace(
+            EMPTY_MODEL_RUNNER_OUTPUT,
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={request.request_id}
+            ),
+        ),
+    )
+    counts = scheduler.dp_prefill_work_counts()
+    assert request.status == RequestStatus.WAITING
+    assert counts == (1, 0, 0)
+    assert scheduler.dp_prefill_head_shape() == (32, 32)
+    # A short restored suffix is enough to release a solo peer's hold.
+    from vllm.v1.core.sched.adaptive_prefill_hold import AdaptivePrefillHold
+
+    policy = AdaptivePrefillHold(400, minimum_head_rows=1024)
+    policy.decode_us = policy.decode_reserves[3] = 38_000
+    policy.solo_costs[policy._shape(2048, 4096)] = 200_000
+    assert policy.advance(
+        (1, 2, 0), [1, 0], (38_000,) * 2, 0, (2048, 4096), 4, step=(0, 1)
+    )
+    assert not policy.advance(
+        (1 + counts[0], 2, 0), [1, 1], (38_000,) * 2, 0, (2080, 4128), 4, step=(0, 2)
+    )
+    scheduler.set_dp_prefill_policy(False, 0)
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 32}
+
+
+def test_dp_prefill_probe_and_held_waiting_steps_do_not_register_checkpoint(
+    monkeypatch,
+):
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT", "1")
+    monkeypatch.setenv("V4FLASH_KV_SOFT_CHECKPOINT_PAGES", "64")
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    producer, consumer = create_requests(
+        num_requests=2, num_tokens=65, same_prompt=True
+    )
+    manager = scheduler.kv_cache_manager
+    assert manager.allocate_slots(producer, 32) is not None
+    manager.cache_blocks(producer, 32)
+    manager.free(producer)
+    state = manager.block_pool._soft_checkpoint
+
+    def registrations():
+        return state.metrics["registered"] + state.metrics["refreshed"]
+
+    before = registrations()
+    scheduler.add_request(consumer)
+    for _ in range(2):
+        assert manager.get_num_cached_tokens(consumer) == 32
+        assert scheduler.dp_prefill_head_shape() == (33, 32)
+        scheduler.set_dp_prefill_policy(True, 0)
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert registrations() == before
+    scheduler.set_dp_prefill_policy(False, 0)
+    assert scheduler.schedule().num_scheduled_tokens == {consumer.request_id: 33}
+    assert registrations() == before + 1
 
 
 def test_dp_prefill_cancel_clears_hold_and_empty_wave_resets_cap():

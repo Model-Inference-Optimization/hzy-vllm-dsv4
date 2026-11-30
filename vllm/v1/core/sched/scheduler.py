@@ -3,9 +3,10 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -393,6 +394,8 @@ class Scheduler(SchedulerInterface):
         # is disabled in this case.
         self.prefill_capacity_bound = False
         self.dp_prefill_hold = False
+        self._dp_prefill_head_ids: WeakKeyDictionary[Request, int] = WeakKeyDictionary()
+        self._dp_prefill_head_counter = itertools.count(1)
         self.dp_prefill_token_cap = 0
         # The DP engine core drives this cadence from a counter shared across
         # ranks; an engine without one never throttles, so apply the interval
@@ -681,16 +684,22 @@ class Scheduler(SchedulerInterface):
         return max(end - start, 0)
 
     def _get_local_prefix_cache_hit(
-        self, request: Request, max_cache_hit_length: int | None = None
+        self,
+        request: Request,
+        max_cache_hit_length: int | None = None,
+        *,
+        lookup_effects: list[Callable[[], None]] | None = None,
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         connector = self.connector
         if connector is not None and connector.supports_divergent_local_hybrid_hits:
             return self.kv_cache_manager.get_computed_blocks_for_connector(
-                request, max_cache_hit_length
+                request, max_cache_hit_length, lookup_effects=lookup_effects
             )
 
         blocks, num_local, shared_prefix_boundary = (
-            self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+            self.kv_cache_manager.get_computed_blocks(
+                request, max_cache_hit_length, lookup_effects=lookup_effects
+            )
         )
         return blocks, num_local, shared_prefix_boundary, False
 
@@ -719,19 +728,88 @@ class Scheduler(SchedulerInterface):
         self.dp_prefill_hold = hold
         self.dp_prefill_token_cap = token_cap
         self.dp_prefill_deferred = False
+        self.dp_prefill_held_head_seq = 0
 
     def dp_prefill_work_counts(self) -> tuple[int, int, int]:
-        continuing = bool(self._inflight_prefills) or any(
-            request.is_prefill_chunk for request in self.running
-        )
-        prefill = continuing or bool(
-            self.waiting or self.kv_holding_waiting or self.async_kv_waiting
-        )
+        return self.dp_prefill_probe()[0]
+
+    def _dp_prefill_head_id(self, request: Request) -> int:
+        seq = self._dp_prefill_head_ids.get(request)
+        if seq is None:
+            seq = self._dp_prefill_head_ids[request] = next(
+                self._dp_prefill_head_counter
+            )
+        return seq
+
+    def dp_prefill_probe(self) -> tuple[tuple[int, int, int], tuple[int, int], int]:
+        if self.finished_recving_kv_req_ids:
+            for request in self.kv_holding_waiting:
+                self._try_restore_waiting_kv(request)
+
+        continuing = any(
+            request.status == RequestStatus.RUNNING
+            for request in self._inflight_prefills
+        ) or any(request.is_prefill_chunk for request in self.running)
         decode = any(
             not request.is_prefill_chunk and request.num_output_tokens > 0
             for request in self.running
         )
-        return int(prefill), int(decode), int(continuing)
+        if continuing:
+            return (1, int(decode), 1), (0, 0), 0
+        head, shape = self._dp_waiting_prefill()
+        seq = self._dp_prefill_head_id(head) if head is not None else 0
+        return (int(head is not None), int(decode), 0), shape, seq
+
+    def _dp_waiting_prefill(self) -> tuple[Request | None, tuple[int, int]]:
+        budget = self.scheduler_config.max_num_batched_tokens
+
+        def first_prefill(
+            queue: RequestQueue,
+        ) -> tuple[Request | None, tuple[int, int]]:
+            for request in queue:
+                if (
+                    request.status
+                    == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                ):
+                    structured = request.structured_output_request
+                    grammar = structured.grammar if structured is not None else None
+                    if grammar is None or isinstance(grammar, Exception):
+                        continue
+                elif request.status not in (
+                    RequestStatus.WAITING,
+                    RequestStatus.PREEMPTED,
+                ):
+                    continue
+                if request.num_stale_output_tokens and not request.drop_stale_output:
+                    continue
+                computed = request.num_computed_tokens
+                if computed == 0:
+                    computed = self.kv_cache_manager.get_num_cached_tokens(request)
+                rows = min(budget, request.num_tokens - computed)
+                if rows > 1:
+                    return request, (rows, computed)
+            return None, (0, 0)
+
+        if (
+            self._pause_state == PauseState.PAUSED_ALL
+            or len(self.running) + self.num_waiting_for_streaming_input
+            >= self.max_num_active_reqs
+        ):
+            return None, (0, 0)
+        held, held_shape = first_prefill(self.kv_holding_waiting)
+        if held is not None or self._pause_state == PauseState.PAUSED_NEW:
+            return held, held_shape
+        waiting, waiting_shape = first_prefill(self.waiting)
+        remote, remote_shape = first_prefill(self.async_kv_waiting)
+        if remote is None:
+            return waiting, waiting_shape
+        if waiting is None or (
+            remote < waiting
+            if self.policy == SchedulingPolicy.PRIORITY
+            else remote.arrival_time < waiting.arrival_time
+        ):
+            return remote, remote_shape
+        return waiting, waiting_shape
 
     def dp_prefill_decode_rows(self) -> int:
         return sum(
@@ -751,19 +829,11 @@ class Scheduler(SchedulerInterface):
             if request.is_prefill_chunk:
                 computed = request.num_computed_tokens
                 return min(budget, max(0, request.num_tokens - computed)), computed
-        queue = self.kv_holding_waiting or self._next_waiting_queue(take_async_kv=True)
-        if not queue:
-            return 0, 0
-        request = queue.peek_request()
-        if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
-            return 0, 0
-        computed = request.num_computed_tokens
-        if computed == 0:
-            computed = self.kv_cache_manager.get_num_cached_tokens(request)
-        return min(budget, max(0, request.num_tokens - computed)), computed
+        return self.dp_prefill_probe()[1]
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self.dp_prefill_held_head_seq = 0
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -803,6 +873,7 @@ class Scheduler(SchedulerInterface):
         # Whether a waiting request was admitted with prompt left to compute.
         # Separate from `prefill_scheduled`, which covers only the running loop.
         prefill_admitted = False
+        held_prefill: Request | None = None
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -1201,6 +1272,9 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                lookup_effects: list[Callable[[], None]] | None = (
+                    [] if defer_prefills or self.dp_prefill_hold else None
+                )
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1220,7 +1294,9 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens,
                         request.shared_prefix_boundary,
                         hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    ) = self._get_local_prefix_cache_hit(
+                        request, max_cache_hit_length, lookup_effects=lookup_effects
+                    )
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1301,7 +1377,9 @@ class Scheduler(SchedulerInterface):
                                 num_new_local_computed_tokens,
                                 request.shared_prefix_boundary,
                             ) = self.kv_cache_manager.get_computed_blocks(
-                                request, max_cache_hit_length
+                                request,
+                                max_cache_hit_length,
+                                lookup_effects=lookup_effects,
                             )
 
                         connector_prefix_cache_queries = (
@@ -1390,15 +1468,21 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                if not load_kv_async and num_computed_tokens < request.num_tokens - 1:
+                    self.dp_prefill_deferred = self.dp_prefill_hold
+                    if defer_prefills or self.dp_prefill_deferred:
+                        if self.dp_prefill_deferred:
+                            held_prefill = request
+                        break
+                if lookup_effects:
+                    for effect in lookup_effects:
+                        effect()
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
                 else:
-                    if num_computed_tokens < request.num_tokens - 1:
-                        self.dp_prefill_deferred = self.dp_prefill_hold
-                        if defer_prefills or self.dp_prefill_deferred:
-                            break
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
@@ -1761,6 +1845,12 @@ class Scheduler(SchedulerInterface):
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        if (
+            held_prefill is not None
+            and total_num_scheduled_tokens
+            and not self.dp_prefill_last_rows
+        ):
+            self.dp_prefill_held_head_seq = self._dp_prefill_head_id(held_prefill)
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
         # Count this step before stamping the cadence below, so that
         # last_prefill_step includes the step that carried the prefill.
@@ -3736,22 +3826,30 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
+    def _try_restore_waiting_kv(self, request: Request) -> bool:
+        if (
+            request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+            or request.request_id not in self.finished_recving_kv_req_ids
+        ):
+            return False
+        self._update_waiting_for_remote_kv(request)
+        self._reserve_parked(request)
+        request.status = (
+            RequestStatus.PREEMPTED
+            if request.num_preemptions
+            else RequestStatus.WAITING
+        )
+        return True
+
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
         it should be skipped for this step."""
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             # Check whether async loading requests are finished.
             request_id = request.request_id
-            if request_id not in self.finished_recving_kv_req_ids:
+            if not self._try_restore_waiting_kv(request):
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
                 return False
-            # Promote request to waiting or preempted.
-            self._update_waiting_for_remote_kv(request)
-            self._reserve_parked(request)
-            if request.num_preemptions:
-                request.status = RequestStatus.PREEMPTED
-            else:
-                request.status = RequestStatus.WAITING
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             # Check whether grammar compilation has finished.

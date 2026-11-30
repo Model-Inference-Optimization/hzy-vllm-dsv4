@@ -38,6 +38,7 @@ class PauseState(enum.IntEnum):
 class SchedulerInterface(ABC):
     dp_prefill_last_rows = 0
     dp_prefill_deferred = False
+    dp_prefill_held_head_seq = 0
 
     def set_dp_prefill_policy(self, hold: bool, token_cap: int) -> None:
         """Set the DP prefill deferral state and optional token cap."""
@@ -59,6 +60,10 @@ class SchedulerInterface(ABC):
     def dp_prefill_head_shape(self) -> tuple[int, int]:
         """Return uncached rows and prior context length for the next prefill."""
         return 0, 0
+
+    def dp_prefill_probe(self) -> tuple[tuple[int, int, int], tuple[int, int], int]:
+        """Return local work counts, the waiting prefill shape and its sequence."""
+        return self.dp_prefill_work_counts(), (0, 0), 0
 
     @abstractmethod
     def __init__(

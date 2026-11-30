@@ -23,6 +23,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
+from . import kv_soft_checkpoint
 from .cache_checkpoint_publisher import EngineCheckpointPublisher
 
 # The deployed announcement lease is 30 seconds.
@@ -332,16 +333,23 @@ def _tokens(request):
     return getattr(request, "all_token_ids", None)
 
 
-def lookup(coordinator, request, maximum):
-    """Run the existing finder exactly once with a scoped token bridge."""
+def lookup(coordinator, request, maximum, *, result=None):
+    """Find or register a precomputed hit with a scoped token bridge."""
     state = _state(coordinator)
     publisher = (
         getattr(state, "_cache_checkpoint_publisher", None)
         if state is not None
         else None
     )
+
+    def find_or_register():
+        if result is None:
+            return coordinator.find_longest_cache_hit(request.block_hashes, maximum)
+        kv_soft_checkpoint.register_result(coordinator, request.block_hashes, result)
+        return result
+
     if publisher is None:
-        return coordinator.find_longest_cache_hit(request.block_hashes, maximum)
+        return find_or_register()
     previous = getattr(state, "_cache_checkpoint_context", None)
     try:
         tokens = _tokens(request)
@@ -354,7 +362,7 @@ def lookup(coordinator, request, maximum):
         _fail(publisher, f"request checkpoint binding failed: {exc}")
         state._cache_checkpoint_context = None
     try:
-        result = coordinator.find_longest_cache_hit(request.block_hashes, maximum)
+        hit = find_or_register()
     finally:
         state._cache_checkpoint_context = previous
     if getattr(state, "_cache_checkpoint_trace", None) is not None:
@@ -363,7 +371,7 @@ def lookup(coordinator, request, maximum):
             _flush_trace(state)
         except Exception as exc:
             _fail(publisher, f"checkpoint diagnostic heartbeat failed: {exc}")
-    return result
+    return hit
 
 
 def registered(coordinator, block_hashes, key, hit, hit_blocks):

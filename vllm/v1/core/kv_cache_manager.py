@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -271,7 +271,7 @@ class KVCacheManager:
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.num_tokens - 1, register=False
         )
         return num_computed_tokens
 
@@ -287,7 +287,11 @@ class KVCacheManager:
         )
 
     def get_computed_blocks(
-        self, request: Request, max_cache_hit_length: int | None = None
+        self,
+        request: Request,
+        max_cache_hit_length: int | None = None,
+        *,
+        lookup_effects: list[Callable[[], None]] | None = None,
     ) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
         Note that the computed blocks must be full.
@@ -297,6 +301,8 @@ class KVCacheManager:
             max_cache_hit_length: Upper bound on the hit length. Defaults to
                 ``request.get_max_cache_hit_length()``; explicit bounds can only
                 reduce the request's cache hit limit.
+            lookup_effects: If provided, collect registration and cache events
+                for the caller to publish after the admission gate.
 
         Returns:
             A tuple containing:
@@ -323,12 +329,38 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        computed_blocks, num_new_computed_tokens, num_uncached = (
-            cache_checkpoint_hooks.lookup(
+        if lookup_effects is None:
+            result = cache_checkpoint_hooks.lookup(
                 self.coordinator, request, max_cache_hit_length
             )
-        )
+            self._emit_prefix_hit(request, result[0], result[1])
+        else:
+            result = self.coordinator.find_longest_cache_hit(
+                request.block_hashes, max_cache_hit_length, register=False
+            )
 
+            def record_lookup() -> None:
+                cache_checkpoint_hooks.lookup(
+                    self.coordinator, request, max_cache_hit_length, result=result
+                )
+                self._emit_prefix_hit(request, result[0], result[1])
+
+            lookup_effects.append(record_lookup)
+
+        computed_blocks, num_new_computed_tokens, num_uncached = result
+        # Pin the longest group hit at a sparse-retention junction.
+        shared_prefix_boundary = (
+            num_new_computed_tokens + num_uncached if num_uncached else 0
+        )
+        blocks = self.create_kv_cache_blocks(computed_blocks)
+        return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def _emit_prefix_hit(
+        self,
+        request: Request,
+        computed_blocks: tuple[list[KVCacheBlock], ...],
+        num_new_computed_tokens: int,
+    ) -> None:
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
         # (e.g. gateway) can learn about them.
@@ -339,19 +371,12 @@ class KVCacheManager:
         ):
             self.coordinator.emit_cached_block_events(request, computed_blocks)
 
-        # The junction to pin is where the lagging sparse-retention group stops
-        # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
-        # the longest single-group hit. Sub-block gaps are left to the mask,
-        # which floors to the alignment boundary (a no-op there).
-        shared_prefix_boundary = (
-            num_new_computed_tokens + num_uncached if num_uncached else 0
-        )
-
-        blocks = self.create_kv_cache_blocks(computed_blocks)
-        return blocks, num_new_computed_tokens, shared_prefix_boundary
-
     def get_computed_blocks_for_connector(
-        self, request: Request, max_cache_hit_length: int | None = None
+        self,
+        request: Request,
+        max_cache_hit_length: int | None = None,
+        *,
+        lookup_effects: list[Callable[[], None]] | None = None,
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         """Local prefix-cache lookup for a request scheduled with a KV connector.
 
@@ -378,7 +403,9 @@ class KVCacheManager:
             and isinstance(coordinator, HybridKVCacheCoordinator)
             and coordinator.full_attention_group_id is not None
         ):
-            return *self.get_computed_blocks(request, max_cache_hit_length), False
+            return *self.get_computed_blocks(
+                request, max_cache_hit_length, lookup_effects=lookup_effects
+            ), False
 
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0, False
@@ -392,7 +419,9 @@ class KVCacheManager:
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
             # that every group agrees on.
-            return *self.get_computed_blocks(request, max_cache_hit_length), False
+            return *self.get_computed_blocks(
+                request, max_cache_hit_length, lookup_effects=lookup_effects
+            ), False
 
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)

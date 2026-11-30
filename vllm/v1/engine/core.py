@@ -2839,16 +2839,18 @@ class DPEngineCoreProc(EngineCoreProc):
         trace = self.dp_prefill_trace is not None
         adaptive = self.dp_prefill_adaptive
         probe_start = time.monotonic_ns() if trace or adaptive is not None else 0
-        counts = self.scheduler.dp_prefill_work_counts()
+        counts, (rows, prior_context), head_seq = self.scheduler.dp_prefill_probe()
         local_state = list(counts)
         if adaptive is not None:
             elapsed_us = 0
             if self.dp_prefill_step_ns:
                 elapsed_us = (probe_start - self.dp_prefill_step_ns) // 1000
             self.dp_prefill_step_ns = probe_start
-            ready = counts[0] and not counts[2]
-            rows, prior_context = (
-                self.scheduler.dp_prefill_head_shape() if ready else (0, 0)
+            local_rank = self.dp_group.rank()
+            held_seq = (
+                self.scheduler.dp_prefill_held_head_seq
+                if adaptive.solo_rank == local_rank
+                else 0
             )
             local_state.extend(
                 (
@@ -2856,15 +2858,16 @@ class DPEngineCoreProc(EngineCoreProc):
                     rows,
                     prior_context,
                     self.scheduler.dp_prefill_decode_rows(),
+                    held_seq,
+                    adaptive.hold_reserve_us if held_seq else 0,
                 )
             )
-            local_rank = self.dp_group.rank()
             elapsed_by_rank = [0] * self.dp_group.size()
             elapsed_by_rank[local_rank] = elapsed_us
             local_state.extend(elapsed_by_rank)
-            rank_ready = [0] * self.dp_group.size()
-            rank_ready[local_rank] = int(rows > 0)
-            local_state.extend(rank_ready)
+            head_seqs = [0] * self.dp_group.size()
+            head_seqs[local_rank] = head_seq
+            local_state.extend(head_seqs)
         dtype = torch.int64 if adaptive is not None else torch.int32
         state = torch.tensor(local_state, dtype=dtype, device="cpu")
         cpu_all_reduce_(
@@ -2888,16 +2891,26 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             enabled = self.dp_prefill_phase.enabled
         else:
-            previous_rows, head_rows, prior_context, decode_rows = shared[3:7]
+            (
+                previous_rows,
+                head_rows,
+                prior_context,
+                decode_rows,
+                held_seq,
+                reserve_us,
+            ) = shared[3:9]
             dp_size = self.dp_group.size()
-            elapsed_by_rank_us = tuple(shared[7 : 7 + dp_size])
+            elapsed_by_rank_us = tuple(shared[9 : 9 + dp_size])
             hold = adaptive.advance(
                 (prefill_ranks, decode_ranks, continuing_ranks),
-                shared[7 + dp_size :],
+                shared[9 + dp_size :],
                 elapsed_by_rank_us,
                 previous_rows,
                 (head_rows, prior_context),
                 decode_rows,
+                step=(self.current_wave, self.step_counter),
+                previous_hold_seq=held_seq,
+                previous_hold_reserve_us=reserve_us,
             )
             budget = 0
             enabled = adaptive.solo_rank is not None

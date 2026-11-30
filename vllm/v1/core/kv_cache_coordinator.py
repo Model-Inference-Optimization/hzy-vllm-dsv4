@@ -523,6 +523,8 @@ class KVCacheCoordinator(ABC):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        register: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Returns the per-group hit blocks, the hit length, and the number of
         ``num_uncached_common_prefix_tokens`` (a shared prefix that a
@@ -578,6 +580,8 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        register: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(self.num_single_type_manager)
@@ -641,6 +645,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        register: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
@@ -655,7 +661,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         )
         # Single group: nothing "uncached common" -- no other group to lag it.
         result = hit_blocks, hit_length, 0
-        kv_soft_checkpoint.register_result(self, block_hashes, result)
+        if register:
+            kv_soft_checkpoint.register_result(self, block_hashes, result)
         return result
 
 
@@ -867,6 +874,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        register: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Find the longest cache hit using an iterative fixed-point algorithm.
 
@@ -878,6 +887,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         Args:
             block_hashes: The block hashes of the request.
             max_cache_hit_length: The maximum length of the cache hit.
+            register: Register a verified soft checkpoint for the hit.
 
         Returns:
             A tuple containing:
@@ -999,7 +1009,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
         )
         result = cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
-        kv_soft_checkpoint.register_result(self, block_hashes, result)
+        if register:
+            kv_soft_checkpoint.register_result(self, block_hashes, result)
         return result
 
     def find_longest_cache_hit_per_group(
