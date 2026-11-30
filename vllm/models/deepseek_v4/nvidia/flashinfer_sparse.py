@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import hashlib
+import os
+from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -47,7 +51,31 @@ _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
 _flashinfer_dsv4_retired_workspaces: list[torch.Tensor] = []
 
 
+@cache
+def _activate_native_pv_library() -> None:
+    library = os.environ.get("V4FLASH_NATIVE_PV_LIBRARY")
+    if library is None:
+        return
+    import tvm_ffi
+    from flashinfer.mla._sparse_mla_sm120 import _api, _execution, _prepared
+
+    path = Path(library).resolve(strict=True)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    module = tvm_ffi.load_module(str(path))
+
+    def get_module():
+        return module
+
+    _execution.get_sparse_mla_sm120_module = get_module
+    _api._get_sparse_mla_sm120_decode_module = get_module
+    _prepared.get_sparse_mla_sm120_module = get_module
+    _prepared._functional_plans.clear()
+    logger.info("Loaded SM120 native PV library %s sha256=%s", path, digest)
+
+
 def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
+    _activate_native_pv_library()
     workspace = _flashinfer_dsv4_workspace_by_device.get(device)
     if workspace is None:
         workspace = torch.zeros(

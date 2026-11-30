@@ -1,0 +1,47 @@
+--- a/include/flashinfer/attention/sparse_mla_sm120/compute/warp_tiles.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/compute/warp_tiles.cuh
+@@ -80,14 +80,28 @@
+   }
+ }
+
+-template <int KV_STRIDE, int W_STRIDE, int KSTEPS, bool ROW_XOR>
++template <int KV_STRIDE, int W_STRIDE, int KSTEPS, bool ROW_XOR, bool TASK4_NATIVE_B = false>
+ __device__ __forceinline__ void pv_fp8_d2_16x8_pair(float (&acc0)[4], float (&acc1)[4],
+                                                     const uint8_t* w0, const uint8_t* w1,
+                                                     const uint8_t* v, int dim, int lane) {
+ #pragma unroll
+   for (int ks = 0; ks < KSTEPS; ks++) {
+     uint32_t b0, b1;
+-    d2_load_b_fp8<KV_STRIDE>(b0, b1, v, ks * 32, dim, lane);
++    if constexpr (TASK4_NATIVE_B) {
++      // TASK4_NATIVE_PV_B_V1. Raw transposed-byte LDSM gives B packing:
++      // v0/v2 bytes = entries {4*tid+0..3} at dim+gid and K halves0/16.
++      // v1/v3 hold the adjacent8 dimensions. No CUTLASS unpack is applied.
++      // Source/destination layout inversion is checked by verify_cpu.py.
++      // All addresses are16B aligned; every lane participates in ldmatrix.
++      uint32_t v0, v1, v2, v3;
++      const int aligned_dim = dim & ~15;
++      ldmatrix_load_a_packed_16x32_bytes_trans<KV_STRIDE>(
++          v0, v1, v2, v3, v, ks * 32, aligned_dim, lane);
++      b0 = (dim & 8) ? v1 : v0;
++      b1 = (dim & 8) ? v3 : v2;
++    } else {
++      d2_load_b_fp8<KV_STRIDE>(b0, b1, v, ks * 32, dim, lane);
++    }
+     uint32_t a00, a01, a02, a03, a10, a11, a12, a13;
+     ldmatrix_load_a_packed_16x32_bytes_layout<ROW_XOR>(a00, a01, a02, a03, w0 + ks * 32, W_STRIDE,
+                                                        lane);
+--- a/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+@@ -668,7 +668,10 @@
+                 int dim = vc * CT::V_CHUNK + mwarp * (CT::NT_PER_WARP_XV * 8) + nt * 8;
+                 float xv0[4] = {0.f, 0.f, 0.f, 0.f};
+                 float xv1[4] = {0.f, 0.f, 0.f, 0.f};
+-                pv_fp8_d2_16x8_pair<KV::KV_SMEM_STRIDE, BI + 16, CT::XV_KSTEPS, USE_WFP8_ROW_XOR>(
++                pv_fp8_d2_16x8_pair<KV::KV_SMEM_STRIDE, BI + 16, CT::XV_KSTEPS,
++                    USE_WFP8_ROW_XOR,
++                    (MT == ModelType::DSV4 && NUM_HEADS == 64 &&
++                     QkMode == QkComputeMode::BF16 && DUAL_CACHE)>(
+                     xv0, xv1, p_vscale_fp8_g0, p_vscale_fp8_g1, kv_smem, dim, lane);
+                 float sc00 = vc_sc0[gid], sc01 = vc_sc0[gid + 8];
+                 acc_o[0][ti_acc][0] += xv0[0] * sc00;
