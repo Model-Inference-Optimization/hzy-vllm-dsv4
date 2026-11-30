@@ -948,22 +948,18 @@ def _sm120_native_full_decode_layout(
     decode_lens_cpu: torch.Tensor,
     seq_lens_cpu_upper_bound: torch.Tensor | None,
     num_decode_tokens: int,
-    max_decode_len: int,
+    next_n: int,
 ) -> bool:
-    """Only full n4 rows and trailing complete null rows use native layout."""
+    """Only full decode rows and trailing complete null rows use native layout."""
     lengths = decode_lens_cpu.tolist()
-    if (
-        max_decode_len != 4
-        or not lengths
-        or num_decode_tokens != len(lengths) * max_decode_len
-    ):
+    if next_n < 2 or not lengths or num_decode_tokens != len(lengths) * next_n:
         return False
     first_null = next(
         (i for i, value in enumerate(lengths) if value == 0), len(lengths)
     )
     if (
         first_null == 0
-        or any(value != 4 for value in lengths[:first_null])
+        or any(value != next_n for value in lengths[:first_null])
         or any(value != 0 for value in lengths[first_null:])
     ):
         return False
@@ -990,7 +986,7 @@ def _supports_native_decode(next_n: int) -> bool:
     if (
         current_platform.is_device_capability_family(120)
         and os.environ.get("V4FLASH_INDEXER_SM120_NATIVE_NEXT_N") == "1"
-        and next_n == 4
+        and next_n > 2
     ):
         return native_next_n_supported(next_n)
     return next_n in (1, 2)
@@ -1767,12 +1763,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             sm120_native_full_decode_layout = (
                 not (self.use_flattening or self.supports_varlen)
                 and current_platform.is_device_capability_family(120)
-                and next_n == 4
+                and next_n > 2
+                and max_decode_len == next_n
                 and _sm120_native_full_decode_layout(
                     decode_lens_cpu,
                     common_attn_metadata.seq_lens_cpu_upper_bound,
                     num_decode_tokens,
-                    max_decode_len,
+                    next_n,
                 )
             )
             use_native = (
