@@ -2312,23 +2312,22 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     )
     scheduler.update_from_output(output, model_runner_output)
 
-    # Schedule the next step. All three requests are running.
-    # Processed the remaining prefills of the first and second requests.
+    # SRPF gives the first two requests the extra rows and reserves a floor
+    # of 256 for the third.
     output1 = scheduler.schedule()
     assert len(scheduler.running) == 3
     assert len(output1.scheduled_new_reqs) == 0
     assert output1.scheduled_cached_reqs.num_reqs == 3
     assert len(output1.finished_req_ids) == 0
     assert output1.num_scheduled_tokens[requests[0].request_id] == 400
-    assert output1.num_scheduled_tokens[requests[1].request_id] == 400
-    assert output1.num_scheduled_tokens[requests[2].request_id] == 224
+    assert output1.num_scheduled_tokens[requests[1].request_id] == 368
+    assert output1.num_scheduled_tokens[requests[2].request_id] == 256
 
     # Schedule the third step. All three requests are running.
-    # First and second requests are in the decode stage.
-    # All the remaining tokens in the third request are processed.
+    # The first request decodes and both remaining prompts finish.
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id for request in requests],
-        sampled_token_ids=[[0], [0]] + [[] for _ in range(len(requests) - 2)],
+        sampled_token_ids=[[0], [], []],
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=[],
@@ -2340,8 +2339,8 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     assert output2.scheduled_cached_reqs.num_reqs == 3
     assert len(output2.finished_req_ids) == 0
     assert output2.num_scheduled_tokens[requests[0].request_id] == 1
-    assert output2.num_scheduled_tokens[requests[1].request_id] == 1
-    assert output2.num_scheduled_tokens[requests[2].request_id] == 800 - 224 - 224
+    assert output2.num_scheduled_tokens[requests[1].request_id] == 32
+    assert output2.num_scheduled_tokens[requests[2].request_id] == 320
 
 
 def test_long_prefill_threshold_ignored_when_alone():
