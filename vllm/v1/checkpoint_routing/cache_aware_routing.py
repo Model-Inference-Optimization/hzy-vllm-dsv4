@@ -39,6 +39,9 @@ class _Pending:
     _epoch: int
     _prefixes: tuple[bytes, ...]
     _uncached_tokens: int
+    request_id: str | None = None
+    admitted_at: float = 0.0
+    matched_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,7 @@ class CacheAwareRouter:
         self.max_load_skew = max_load_skew
         self.max_hint_blocks_per_rank = max_hint_blocks_per_rank
         self.token_encoding = token_encoding
-        self._hints: list[set[bytes]] = [set() for _ in range(rank_count)]
+        self._hints: list[dict[bytes, float]] = [{} for _ in range(rank_count)]
         self._epochs = [0] * rank_count
         self._loads = [RankLoad(0, 0) for _ in range(rank_count)]
         self._pending: dict[str, _Pending] = {}
@@ -179,6 +182,7 @@ class CacheAwareRouter:
         prefixes: tuple[bytes, ...],
         *,
         announcements: tuple[int, ...] | None = None,
+        request_id: str | None = None,
     ) -> RoutingDecision:
         """Atomically choose and reserve from trusted, already hashed input.
 
@@ -213,73 +217,25 @@ class CacheAwareRouter:
         announced = announcements or (0,) * self.rank_count
         with self._lock:
             before = self._snapshot_loads()
-            historical = []
-            for hints in self._hints:
-                blocks = 0
-                for prefix in prefixes:
-                    if prefix not in hints:
-                        break
-                    blocks += 1
-                historical.append(blocks * self.block_size)
+            historical = self._historical_matches(prefixes)
             matches = [max(hint, notice) for hint, notice in zip(historical, announced)]
             order = [
                 (self._cursor + i) % self.rank_count for i in range(self.rank_count)
             ]
-            minimum_work = min(x.prompt_tokens for x in before)
-            minimum_inflight = min(x.inflight for x in before)
-            load_eligible = [
-                r
-                for r in order
-                if (
-                    before[r].inflight <= minimum_inflight + self.max_load_skew
-                    and before[r].prompt_tokens
-                    <= minimum_work + self.max_load_skew * count
-                )
-            ]
-            useful = [
-                r
-                for r in order
-                if (
-                    matches[r] >= self.min_match_tokens
-                    and matches[r] >= count * self.min_match_fraction
-                )
-            ]
-            eligible = [r for r in useful if r in load_eligible]
-            if eligible:
-                rank = min(
-                    eligible,
-                    key=lambda r: (
-                        -matches[r],
-                        -announced[r],
-                        before[r].prompt_tokens,
-                        before[r].inflight,
-                    ),
-                )
-                reason = (
-                    "announced_checkpoint"
-                    if announced[rank] >= historical[rank] and announced[rank] > 0
-                    else "historical_prefix_hint"
-                )
-            elif load_eligible:
-                rank = min(
-                    load_eligible,
-                    key=lambda r: (
-                        before[r].observed_hint_tokens
-                        + before[r].reserved_uncached_tokens,
-                        before[r].inflight,
-                        before[r].prompt_tokens,
-                    ),
-                )
-                reason = "load_guard" if useful else "cold_least_load"
-            else:
-                rank = min(
-                    order, key=lambda r: (before[r].inflight, before[r].prompt_tokens)
-                )
-                reason = "load_guard_conflict_least_inflight"
+            rank, reason = self._choose_rank(
+                count, before, historical, announced, matches, order
+            )
             reservation = uuid.uuid4().hex
-            uncached = count - matches[rank]
+            uncached = self._new_work(count, matches[rank])
             self._pending[reservation] = _Pending(
-                rank, count, self._epochs[rank], prefixes, uncached
+                rank,
+                count,
+                self._epochs[rank],
+                prefixes,
+                uncached,
+                request_id,
+                time.monotonic(),
+                matches[rank],
             )
             load = self._loads[rank]
             self._loads[rank] = RankLoad(
@@ -308,6 +264,72 @@ class CacheAwareRouter:
             announced,
         )
 
+    def _new_work(self, count: int, matched: int) -> int:
+        return count - matched
+
+    def _historical_matches(self, prefixes):
+        historical = []
+        for hints in self._hints:
+            blocks = 0
+            for prefix in prefixes:
+                if prefix not in hints:
+                    break
+                blocks += 1
+            historical.append(blocks * self.block_size)
+        return historical
+
+    def _choose_rank(self, count, before, historical, announced, matches, order):
+        minimum_work = min(x.prompt_tokens for x in before)
+        minimum_inflight = min(x.inflight for x in before)
+        load_eligible = [
+            r
+            for r in order
+            if (
+                before[r].inflight <= minimum_inflight + self.max_load_skew
+                and before[r].prompt_tokens <= minimum_work + self.max_load_skew * count
+            )
+        ]
+        useful = [
+            r
+            for r in order
+            if (
+                matches[r] >= self.min_match_tokens
+                and matches[r] >= count * self.min_match_fraction
+            )
+        ]
+        eligible = [r for r in useful if r in load_eligible]
+        if eligible:
+            rank = min(
+                eligible,
+                key=lambda r: (
+                    -matches[r],
+                    -announced[r],
+                    before[r].prompt_tokens,
+                    before[r].inflight,
+                ),
+            )
+            reason = (
+                "announced_checkpoint"
+                if announced[rank] >= historical[rank] and announced[rank] > 0
+                else "historical_prefix_hint"
+            )
+        elif load_eligible:
+            rank = min(
+                load_eligible,
+                key=lambda r: (
+                    before[r].observed_hint_tokens + before[r].reserved_uncached_tokens,
+                    before[r].inflight,
+                    before[r].prompt_tokens,
+                ),
+            )
+            reason = "load_guard" if useful else "cold_least_load"
+        else:
+            rank = min(
+                order, key=lambda r: (before[r].inflight, before[r].prompt_tokens)
+            )
+            reason = "load_guard_conflict_least_inflight"
+        return rank, reason
+
     def _release_load(self, pending: _Pending) -> None:
         rank = pending.rank
         load = self._loads[rank]
@@ -322,7 +344,7 @@ class CacheAwareRouter:
         rank = pending.rank
         if pending._epoch != self._epochs[rank]:
             return False
-        self._hints[rank].update(pending._prefixes)
+        self._hints[rank].update(dict.fromkeys(pending._prefixes, time.monotonic()))
         if len(self._hints[rank]) > self.max_hint_blocks_per_rank:
             self._hints[rank].clear()
             self._epochs[rank] += 1

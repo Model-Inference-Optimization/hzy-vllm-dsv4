@@ -277,7 +277,9 @@ class CheckpointCoordinator:
         announcements = (
             self.index.exact_matches(prefixes) if self.use_announcements else None
         )
-        decision = router.reserve(count, prefixes, announcements=announcements)
+        decision = router.reserve(
+            count, prefixes, announcements=announcements, request_id=request_id
+        )
         record = {
             "binding": binding,
             "decision": decision,
@@ -356,6 +358,19 @@ class CheckpointCoordinator:
         record["request_success"] = outcome == "success"
         self._maybe_history(request_id, record, now)
         return self._status(request_id, record, idempotent=previous == outcome)
+
+    def _engine_first_token(self, request: dict) -> dict:
+        self._fields(request, {"request_id", "rank", "local_cached_tokens"})
+        rank = self._rank(request["rank"])
+        record = self._request(request["request_id"])
+        decision = record["decision"]
+        cached = request["local_cached_tokens"]
+        if rank != decision.rank or type(cached) is not int or cached < 0:
+            raise ValueError("Invalid first-token feedback")
+        first_token = getattr(self._router(), "first_token", None)
+        if first_token is None:
+            raise ValueError("First-token feedback requires workload routing")
+        return {"registered": first_token(decision.reservation, cached)}
 
     def _engine_terminal(self, request: dict, now: float) -> dict:
         # Trusted lifecycle caller classifies actual engine reason and NaNs.
@@ -475,6 +490,7 @@ class CheckpointCoordinator:
                 "engine_finished",
                 "request_success",
                 "engine_terminal",
+                "engine_first_token",
                 "reset_rank",
             }:
                 raise ValueError("unknown coordinator operation")
@@ -488,6 +504,8 @@ class CheckpointCoordinator:
                 return self._submission_update(request)
             if op == "engine_finished":
                 return self._engine_finished(request, now)
+            if op == "engine_first_token":
+                return self._engine_first_token(request)
             if op == "engine_terminal":
                 return self._engine_terminal(request, now)
             if op == "request_success":

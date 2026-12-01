@@ -567,10 +567,26 @@ def notify_engine_outputs(outputs):
             if configured is None or configured[0].get("mode", "shadow") != "route":
                 return
             state = _api_state(configured)
-        # Ordinary decode chunks perform no RPC, trace writes or enum imports.
         items = outputs.outputs
         finished = outputs.finished_requests
-        if not finished and not any(item.finish_reason is not None for item in items):
+        from .workload import SNAPSHOT_ENV
+
+        feedback = (
+            [
+                item
+                for item in items
+                if item.prefill_stats is not None
+                and item.new_token_ids
+                and not item.num_nans_in_logits
+            ]
+            if os.environ.get(SNAPSHOT_ENV)
+            else []
+        )
+        if (
+            not feedback
+            and not finished
+            and not any(item.finish_reason is not None for item in items)
+        ):
             return
         from vllm.v1.engine import FinishReason
 
@@ -624,6 +640,19 @@ def notify_engine_outputs(outputs):
             # does not erase the independent engine-finished fact.
             classified, terminal = [], []
             errors.append(exc)
+        for item in feedback:
+            local_cached = item.prefill_stats.num_local_cached_tokens
+            try:
+                state["rpc"](
+                    {
+                        "op": "engine_first_token",
+                        "request_id": item.request_id,
+                        "rank": rank,
+                        "local_cached_tokens": local_cached,
+                    }
+                )
+            except Exception as exc:
+                errors.append(exc)
         for observation, outcome in classified:
             try:
                 _terminal_rpc(

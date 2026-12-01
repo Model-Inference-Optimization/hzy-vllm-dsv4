@@ -1400,6 +1400,13 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            self._workload_snapshot = None
+            if directory := os.environ.get("V4FLASH_WORKLOAD_SNAPSHOTS"):
+                from vllm.v1.checkpoint_routing.workload import WorkloadSnapshotWriter
+
+                self._workload_snapshot = WorkloadSnapshotWriter(
+                    directory, vllm_config.parallel_config.data_parallel_index
+                )
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -1872,6 +1879,8 @@ class EngineCoreProc(EngineCore):
 
         # Step the engine core.
         outputs, model_executed = self.step_fn()
+        if self._workload_snapshot is not None:
+            self._workload_snapshot.publish(self.scheduler)
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)

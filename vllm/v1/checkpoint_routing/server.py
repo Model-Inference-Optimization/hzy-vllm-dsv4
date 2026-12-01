@@ -5,6 +5,7 @@
 
 import argparse
 import json
+import os
 import signal
 import time
 from pathlib import Path
@@ -33,22 +34,34 @@ def serve(stage, plan, shared_config):
     routing = {}
     if online:
         from .cache_aware_routing import CacheAwareRouter
+        from .workload import SNAPSHOT_ENV, WorkloadRouter
 
-        router = CacheAwareRouter(
-            4,
-            plan["namespace"],
-            block_size=256,
-            **{
-                key: options[key]
-                for key in (
-                    "max_load_skew",
-                    "min_match_tokens",
-                    "min_match_fraction",
-                    "max_hint_blocks_per_rank",
-                    "token_encoding",
-                )
-            },
-        )
+        snapshots = os.environ.get(SNAPSHOT_ENV)
+        router_options = {
+            key: options[key]
+            for key in (
+                "max_load_skew",
+                "min_match_tokens",
+                "min_match_fraction",
+                "max_hint_blocks_per_rank",
+                "token_encoding",
+            )
+        }
+        if snapshots:
+            router: CacheAwareRouter = WorkloadRouter(
+                4,
+                plan["namespace"],
+                block_size=256,
+                snapshot_dir=snapshots,
+                **router_options,
+            )
+        else:
+            router = CacheAwareRouter(
+                4,
+                plan["namespace"],
+                block_size=256,
+                **router_options,
+            )
         routing = {"router": router, "use_announcements": options["use_announcements"]}
     coordinator = CheckpointCoordinator(
         index,

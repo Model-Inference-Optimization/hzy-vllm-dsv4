@@ -1056,3 +1056,57 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
     finally:
         reader.shutdown()
+
+
+def test_tmpfs_negative_lookup_uses_native_positive_and_budget_fallback(tmp_path):
+    import time
+    from pathlib import Path
+
+    from vllm.v1.kv_offload.tiering.fs.agentx_tmpfs import NegativeProbeLookupManager
+
+    tier = FileSystemTierManager(
+        _MOCK_OFFLOADING_SPEC,
+        memoryview(bytearray(16)),
+        "fs",
+        str(tmp_path),
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    lookup = NegativeProbeLookupManager(tier, "fs", max_probes=1)
+    try:
+        assert lookup.lookup(key(1), _CTX) is False
+        assert lookup.lookup(key(2), _CTX) is None
+        assert lookup.budget_fallback == 1
+        lookup.flush()
+        target = Path(tier.file_mapper.get_file_name(key(3)))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+        assert lookup.lookup(key(3), _CTX) is None
+        lookup.flush()
+        deadline = time.monotonic() + 2
+        verdict = None
+        while verdict is None and time.monotonic() < deadline:
+            lookup.drain_results()
+            verdict = lookup.lookup(key(3), _CTX)
+        assert verdict is True
+        assert lookup.missing == 1
+    finally:
+        lookup.shutdown()
+        tier.shutdown()
+
+
+def test_tmpfs_capacity_guard_shares_cap_and_releases_pending(tmp_path):
+    from vllm.v1.kv_offload.tiering.fs.agentx_tmpfs import TmpfsCapacityDetector
+
+    kwargs = dict(cap_bytes=100, free_floor=0, memory_floor=0)
+    a, b = [TmpfsCapacityDetector(tmp_path, **kwargs) for _ in range(2)]
+    a.bind(10)
+    b.bind(10)
+    assert a.should_store(8)
+    assert not b.should_store(3)
+    a.finish_reservation(80)
+    assert a.should_store(1)
+    assert b.should_store(1)
+    assert not b.should_store(1)
+    assert not a.admits(0, 40, 10, 100, 54, 100, 5, 5)
+    assert not a.admits(0, 40, 10, 100, 100, 54, 5, 5)

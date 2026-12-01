@@ -93,3 +93,69 @@ def test_bulk_strict_encoding_preserves_hashes_routes_and_owned_snapshots():
     mutable[0] = 123
     assert candidate._pending[decision.reservation]._prefixes == expected
     candidate.finish(decision.reservation, success=False)
+
+
+def workload_router(tmp_path, rank_count=4, **kwargs):
+    from vllm.v1.checkpoint_routing.workload import WorkloadRouter
+
+    return WorkloadRouter(rank_count, "tests", snapshot_dir=tmp_path, **kwargs)
+
+
+def test_workload_first_token_releases_prefill_and_publishes_prefix(tmp_path):
+    r = workload_router(tmp_path)
+    prompt = list(range(1024))
+    first = r.route(prompt)
+    assert r.first_token(first.reservation, 0)
+    assert r.loads()[first.rank] == RankLoad(1, 0, 1024, 0)
+    second = r.route(prompt)
+    assert second.rank == first.rank
+    assert second.matched_tokens == 1024
+    assert not r.first_token(first.reservation, 0)
+    r.release(first.reservation)
+    assert r.confirm_success(first.reservation)
+    r.finish(second.reservation, success=False)
+
+
+def test_workload_miss_invalidation_preserves_newer_prefixes(tmp_path):
+    r = workload_router(tmp_path, rank_count=1)
+    prompt = list(range(1024))
+    original = complete(r, prompt)
+    count, prefixes = r._prefixes(prompt)
+    pending = r.reserve(count, prefixes)
+    renewal = r.route(prompt[:512])
+    assert r.first_token(renewal.reservation, 256)
+    r.invalidate_missed_prefix(r._pending[pending.reservation], 256)
+    result = r.route(prompt)
+    assert result.rank == original.rank
+    assert result.matched_tokens == 512
+
+
+def test_workload_cold_routes_balance_live_reservations(tmp_path):
+    r = workload_router(tmp_path)
+    ranks = [r.route([i] * 512).rank for i in range(12)]
+    assert ranks == [0, 1, 2, 3] * 3
+
+
+def test_workload_beta_overrides_base_score_for_long_reuse(tmp_path):
+    import json
+
+    now = [0.0]
+    r = workload_router(tmp_path, rank_count=2, clock=lambda: now[0])
+    prompt = list(range(65536))
+    assert complete(r, prompt).rank == 0
+    now[0] = 1.0
+    base = dict(
+        time=now[0],
+        running=1,
+        waiting=0,
+        kv=0.25,
+        token_budget=8192,
+        max_seqs=256,
+    )
+    for rank, remaining in enumerate((70000, 0)):
+        (tmp_path / f"rank-{rank}.json").write_text(
+            json.dumps(base | {"requests": {f"running-{rank}": [remaining, False]}})
+        )
+    chosen = r.route(prompt + [100000] * 256)
+    assert chosen.rank == 0
+    assert chosen.reason == "workload_recompute_cost"
