@@ -103,13 +103,13 @@ def workload_router(tmp_path, rank_count=4, **kwargs):
 
 def test_workload_first_token_releases_prefill_and_publishes_prefix(tmp_path):
     r = workload_router(tmp_path)
-    prompt = list(range(1024))
+    prompt = list(range(2048))
     first = r.route(prompt)
     assert r.first_token(first.reservation, 0)
-    assert r.loads()[first.rank] == RankLoad(1, 0, 1024, 0)
+    assert r.loads()[first.rank] == RankLoad(1, 0, 2048, 0)
     second = r.route(prompt)
     assert second.rank == first.rank
-    assert second.matched_tokens == 1024
+    assert second.matched_tokens == 2048
     assert not r.first_token(first.reservation, 0)
     r.release(first.reservation)
     assert r.confirm_success(first.reservation)
@@ -136,7 +136,35 @@ def test_workload_cold_routes_balance_live_reservations(tmp_path):
     assert ranks == [0, 1, 2, 3] * 3
 
 
-def test_workload_beta_overrides_base_score_for_long_reuse(tmp_path):
+@pytest.mark.parametrize("match,active", [(1024, 1), (2048, 9)])
+def test_workload_short_reuse_does_not_override_active_load(tmp_path, match, active):
+    import json
+
+    now = [0.0]
+    r = workload_router(tmp_path, rank_count=2, clock=lambda: now[0])
+    prompt = list(range(match))
+    assert complete(r, prompt).rank == 0
+    now[0] = 1.0
+    (tmp_path / "rank-0.json").write_text(
+        json.dumps(
+            dict(
+                time=now[0],
+                running=active,
+                waiting=0,
+                kv=0.25,
+                requests={},
+                token_budget=8192,
+                max_seqs=256,
+            )
+        )
+    )
+    assert r.route(prompt + [100000] * 256).rank == 1
+
+
+@pytest.mark.parametrize("active,expected", [(31, 0), (32, 1)])
+def test_workload_beta_overrides_base_score_only_below_active_limit(
+    tmp_path, active, expected
+):
     import json
 
     now = [0.0]
@@ -153,9 +181,11 @@ def test_workload_beta_overrides_base_score_for_long_reuse(tmp_path):
         max_seqs=256,
     )
     for rank, remaining in enumerate((70000, 0)):
-        (tmp_path / f"rank-{rank}.json").write_text(
-            json.dumps(base | {"requests": {f"running-{rank}": [remaining, False]}})
-        )
+        snapshot = base | {
+            "running": active if rank == 0 else 1,
+            "requests": {f"running-{rank}": [remaining, False]},
+        }
+        (tmp_path / f"rank-{rank}.json").write_text(json.dumps(snapshot))
     chosen = r.route(prompt + [100000] * 256)
-    assert chosen.rank == 0
-    assert chosen.reason == "workload_recompute_cost"
+    assert chosen.rank == expected
+    assert (chosen.reason == "workload_recompute_cost") == (expected == 0)

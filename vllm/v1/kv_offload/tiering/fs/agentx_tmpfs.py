@@ -23,11 +23,12 @@ GIB = 1 << 30
 
 
 class NegativeProbeLookupManager(FsAsyncLookupManager):
-    def __init__(self, tier, tier_type, *, max_probes=64, probe_budget_ms=2.0):
+    def __init__(self, tier, tier_type, *, max_probes=2048, probe_budget_ms=5.0):
         super().__init__(tier, tier_type)
         self.max_probes = max_probes
         self.budget_ns = int(probe_budget_ms * 1_000_000)
-        self.probes = self.elapsed_ns = self.missing = self.budget_fallback = 0
+        self.probes = self.elapsed_ns = 0
+        self.present = self.missing = self.budget_fallback = 0
 
     def lookup(self, key, req_context):
         result = super().lookup(key, req_context)
@@ -44,17 +45,21 @@ class NegativeProbeLookupManager(FsAsyncLookupManager):
         try:
             os.stat(self._tier.file_mapper.get_file_name(key))
         except FileNotFoundError:
-            state.generation = self._next_generation
-            self._next_generation += 1
-            state.result = False
-            state.phase = LookupPhase.RESOLVED
+            result = False
             self.missing += 1
-            return False
         except OSError:
-            pass  # The native worker owns other lookup outcomes.
+            return None  # The native worker owns other lookup outcomes.
+        else:
+            # The final path is published atomically once the block is complete.
+            result = True
+            self.present += 1
         finally:
             self.elapsed_ns += time.monotonic_ns() - started
-        return None
+        state.generation = self._next_generation
+        self._next_generation += 1
+        state.result = result
+        state.phase = LookupPhase.RESOLVED
+        return result
 
     def flush(self):
         super().flush()
@@ -197,6 +202,7 @@ class AgentXTmpfsTierManager(FileSystemTierManager):
         temporary.write_text(
             json.dumps(
                 {
+                    "present": self.negative_lookup.present,
                     "missing": self.negative_lookup.missing,
                     "budget_fallback": self.negative_lookup.budget_fallback,
                 }

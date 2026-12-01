@@ -13,6 +13,7 @@ from .cache_aware_routing import CacheAwareRouter, _Pending
 
 SNAPSHOT_ENV = "V4FLASH_WORKLOAD_SNAPSHOTS"
 INTERVAL = 0.05
+ACTIVE_SEQ_LIMIT = 32
 
 
 class WorkloadSnapshotWriter:
@@ -173,7 +174,10 @@ class WorkloadRouter(CacheAwareRouter):
         for row in self._pending.values():
             if row.request_id is not None:
                 pending_by_rank[row.rank][row.request_id] = row
-        predicted = [min(count - 1, match) for match in matches]
+        minimum_match = max(self.min_match_tokens, 2048)
+        predicted = [
+            min(count - 1, match) if match >= minimum_match else 0 for match in matches
+        ]
         scores, geometry = [], []
         for rank, (load, snapshot) in enumerate(zip(before, snapshots)):
             pending = pending_by_rank[rank]
@@ -206,23 +210,24 @@ class WorkloadRouter(CacheAwareRouter):
                 )
                 kv = snapshot["kv"]
                 token_budget, max_seqs = snapshot["token_budget"], snapshot["max_seqs"]
-            unit = token_budget / max_seqs
+            active_limit = min(max_seqs, ACTIVE_SEQ_LIMIT)
+            unit = token_budget / active_limit
             workload = (
                 outstanding + active * unit + waiting * 6 * max(0, kv - 0.5) * unit
             )
             scores.append(workload + self._new_work(count, predicted[rank]))
-            geometry.append((waiting, active, kv, max_seqs))
+            geometry.append((waiting, active, kv, active_limit))
 
         selected = min(order, key=scores.__getitem__)
         candidates = [selected]
         for rank in order:
-            waiting, active, kv, max_seqs = geometry[rank]
+            waiting, active, kv, active_limit = geometry[rank]
             if (
                 rank != selected
                 and predicted[rank] >= 32768
                 and predicted[rank] - predicted[selected] >= 16384
                 and waiting <= 4
-                and active < max_seqs
+                and active < active_limit
                 and kv < 0.80
                 and scores[rank] - scores[selected] <= 65536
             ):

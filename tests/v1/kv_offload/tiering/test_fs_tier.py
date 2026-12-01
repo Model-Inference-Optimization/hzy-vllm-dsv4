@@ -1058,7 +1058,7 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         reader.shutdown()
 
 
-def test_tmpfs_negative_lookup_uses_native_positive_and_budget_fallback(tmp_path):
+def test_tmpfs_probe_resolves_both_verdicts_and_falls_back_over_budget(tmp_path):
     import time
     from pathlib import Path
 
@@ -1081,14 +1081,16 @@ def test_tmpfs_negative_lookup_uses_native_positive_and_budget_fallback(tmp_path
         target = Path(tier.file_mapper.get_file_name(key(3)))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.touch()
-        assert lookup.lookup(key(3), _CTX) is None
+        assert lookup.lookup(key(3), _CTX) is True
+        assert lookup.lookup(key(3), _CTX) is True
+        assert lookup.present == 1
         lookup.flush()
         deadline = time.monotonic() + 2
         verdict = None
         while verdict is None and time.monotonic() < deadline:
             lookup.drain_results()
-            verdict = lookup.lookup(key(3), _CTX)
-        assert verdict is True
+            verdict = lookup.lookup(key(2), _CTX)
+        assert verdict is False
         assert lookup.missing == 1
     finally:
         lookup.shutdown()
