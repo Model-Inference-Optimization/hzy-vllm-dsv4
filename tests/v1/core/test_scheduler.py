@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1433,6 +1434,70 @@ def _start_decoding(scheduler, req_id: str = "run0"):
     _decode_one(scheduler, output, [req_id])
     assert len(scheduler.running) == 1
     return output
+
+
+@pytest.mark.parametrize("hold,aged", [(False, False), (True, False), (False, True)])
+def test_ready_short_prefill_can_run_before_a_running_chunk(hold, aged):
+    scheduler = create_scheduler(
+        enable_prefix_caching=True, max_num_batched_tokens=1024
+    )
+    (seed,) = create_requests(
+        1, num_tokens=512, max_tokens=1, same_prompt=True, req_ids=["seed"]
+    )
+    scheduler.add_request(seed)
+    _decode_one(scheduler, scheduler.schedule(), ["seed"])
+    _start_decoding(scheduler)
+    _, long = create_requests(2, num_tokens=2047, req_ids=["unused", "long"])
+    scheduler.add_request(long)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["run0", "long"], sampled_token_ids=[[0], []])
+    )
+    (short,) = create_requests(1, num_tokens=640, same_prompt=True, req_ids=["short"])
+    if aged:
+        short.arrival_time = time.time() - 31
+    scheduler.add_request(short)
+    scheduler.set_dp_prefill_policy(hold, 0)
+    output = scheduler.schedule()
+    expected = {"run0": 1}
+    if not hold:
+        if not aged:
+            expected["short"] = 128
+        expected["long"] = 1023 - expected.get("short", 0)
+    assert output.num_scheduled_tokens == expected
+    assert list(output.num_scheduled_tokens) == list(expected)
+    if hold or aged:
+        assert short.status == RequestStatus.WAITING
+
+
+@pytest.mark.parametrize("aged", [False, True])
+def test_shortest_running_prefill_reserves_progress_for_other_chunks(aged):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024, long_prefill_token_threshold=512
+    )
+    long, _ = create_requests(2, num_tokens=2040, req_ids=["long", "unused"])
+    _, short = create_requests(2, num_tokens=920, req_ids=["unused", "short"])
+    if aged:
+        long.arrival_time = time.time() - 31
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"long": 512, "short": 512}
+    scheduler.update_from_output(
+        first, ModelRunnerOutput(req_ids=["long", "short"], sampled_token_ids=[[], []])
+    )
+    # Keep both requests far enough from completion to compete for the budget.
+    # The existing per-request threshold remains in effect for this fixture.
+    second = scheduler.schedule()
+    expected = (
+        [("long", 512), ("short", 408)]
+        if aged
+        else [
+            ("short", 408),
+            ("long", 512),
+        ]
+    )
+    assert list(second.num_scheduled_tokens.items()) == expected
 
 
 @pytest.mark.parametrize("interval", [2, 4])

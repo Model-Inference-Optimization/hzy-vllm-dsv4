@@ -109,7 +109,7 @@ if TYPE_CHECKING:
     CMAKE_BUILD_TYPE: Literal["Debug", "Release", "RelWithDebInfo"] | None = None
     VERBOSE: bool = False
     VLLM_ALLOW_LONG_MAX_MODEL_LEN: bool = False
-    VLLM_HTTP_TIMEOUT_KEEP_ALIVE: int = 5  # seconds
+    VLLM_HTTP_TIMEOUT_KEEP_ALIVE: int = 120  # seconds
     VLLM_HTTP_MAX_REQUEST_BODY_SIZE: int = 32 * 1024 * 1024  # bytes
     VLLM_MAX_N_SEQUENCES: int = 16384
     VLLM_MAX_COMPLETION_PROMPTS: int = 1024
@@ -1195,7 +1195,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Timeout in seconds for keeping HTTP connections alive in API server
     "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": lambda: int(
-        os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "5")
+        os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "120")
     ),
     # Maximum request body size in bytes accepted by the HTTP API server; 0
     # removes the limit. Only enforced by the Rust frontend; the Python
