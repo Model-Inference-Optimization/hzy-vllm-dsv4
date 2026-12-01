@@ -832,11 +832,13 @@ class OffloadingConnectorScheduler:
         req: Request,
         group_config: GroupOffloadConfig,
         start_chunk_idx: int,
-    ) -> int | None:
-        """Return the number of consecutive offloaded chunks from the start,
-        or None if the backend deferred a lookup."""
+    ) -> tuple[int | None, bool]:
+        """Return the prefix length and whether loading must wait.
+
+        HIT_PENDING establishes membership, while RETRY leaves the length unknown.
+        """
         hit_count = 0
-        defer_lookup = False
+        saw_retry = saw_pending = False
         for local_idx, key in enumerate(keys):
             result = self.manager.lookup(key, req_context)
             match result:
@@ -848,14 +850,14 @@ class OffloadingConnectorScheduler:
                         key,
                     )
                     hit_count += 1
-                    defer_lookup |= result is LookupResult.HIT_PENDING
+                    saw_pending |= result is LookupResult.HIT_PENDING
                 case LookupResult.RETRY:
                     # Don't break: keep scanning to let manager kick off
                     # async lookups (until a miss is detected).
-                    defer_lookup = True
+                    saw_retry = True
                 case LookupResult.MISS:
                     break
-        return hit_count if not defer_lookup else None
+        return (None, True) if saw_retry else (hit_count, saw_pending)
 
     def _sliding_window_lookup(
         self,
@@ -863,12 +865,13 @@ class OffloadingConnectorScheduler:
         sliding_window_size: int,
         req_context: ReqContext,
         initial_window_size: int | None = None,
-    ) -> int | None:
+    ) -> tuple[int | None, bool]:
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
-        Returns 0 on miss, None if the backend deferred a lookup."""
-        defer_lookup = False
+        The result includes a wait flag. A RETRY leaves the end unknown.
+        """
+        saw_retry = False
         pending_in_window = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
@@ -886,7 +889,7 @@ class OffloadingConnectorScheduler:
                     # Block location uncertain — does not count as hit.
                     # Don't break: keep scanning to let manager kick off
                     # async lookups.
-                    defer_lookup = True
+                    saw_retry = True
                     consecutive_hits = 0
                     pending_in_window = False
                     required_window = sliding_window_size
@@ -897,9 +900,11 @@ class OffloadingConnectorScheduler:
                     required_window = sliding_window_size
             if consecutive_hits == required_window:
                 return (
-                    None if defer_lookup or pending_in_window else idx + required_window
+                    (None, True)
+                    if saw_retry
+                    else (idx + required_window, pending_in_window)
                 )
-        return None if defer_lookup or pending_in_window else consecutive_hits
+        return (None, True) if saw_retry else (consecutive_hits, pending_in_window)
 
     def _lookup_complete_chunks(
         self,
@@ -950,6 +955,8 @@ class OffloadingConnectorScheduler:
         # in this convergence iteration. A non-EAGLE constraint resets it.
         eagle_verified: set[int] = set()
         full_attention_hit_boundary: int | None = None
+        pending_full_attention_boundary: int | None = None
+        full_attention_boundary_known = True
         while lookup_groups:
             looked_up_sliding_window: bool = False
             groups_iter = iter(lookup_groups)
@@ -994,11 +1001,12 @@ class OffloadingConnectorScheduler:
                     and full_attention_hit_boundary is None
                 ):
                     # Groups before the first sparse group are full attention.
-                    full_attention_hit_boundary = (
-                        max_hit_size_tokens
-                        if self._full_attention_groups and not defer_lookup
-                        else 0
-                    )
+                    full_attention_hit_boundary = 0
+                    if self._full_attention_groups and full_attention_boundary_known:
+                        if defer_lookup:
+                            pending_full_attention_boundary = max_hit_size_tokens
+                        else:
+                            full_attention_hit_boundary = max_hit_size_tokens
 
                 # For legacy EAGLE groups, query one extra chunk that will be
                 # popped. Widening applies to every group type: without it, the
@@ -1021,15 +1029,16 @@ class OffloadingConnectorScheduler:
                 # have backend-confirmed hits
                 num_hit_chunks: int | None
                 if sliding_window_size_in_chunks is None:
-                    num_hit_chunks = self._maximal_prefix_lookup(
+                    num_hit_chunks, group_deferred = self._maximal_prefix_lookup(
                         offload_keys,
                         req_status.req_context,
                         req_status.req,
                         group_config,
                         start_chunk_idx,
                     )
+                    full_attention_boundary_known &= num_hit_chunks is not None
                     group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (
-                        num_hit_chunks or 0
+                        0 if group_deferred else num_hit_chunks or 0
                     )
                 else:
                     required_window = sliding_window_size_in_chunks
@@ -1043,7 +1052,7 @@ class OffloadingConnectorScheduler:
                         candidate_end
                     )
                     assert initial_window is not None
-                    num_hit_chunks = self._sliding_window_lookup(
+                    num_hit_chunks, group_deferred = self._sliding_window_lookup(
                         offload_keys,
                         required_window,
                         req_status.req_context,
@@ -1052,9 +1061,8 @@ class OffloadingConnectorScheduler:
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
 
-                if num_hit_chunks is None:
-                    defer_lookup = True
-                else:
+                defer_lookup |= group_deferred
+                if num_hit_chunks is not None:
                     if is_eagle_unverified:
                         num_hit_chunks -= 1
                         eagle_verified.add(group_idx)
@@ -1090,7 +1098,7 @@ class OffloadingConnectorScheduler:
                 "Offloading manager delayed request %s as backend requested",
                 req_status.req.request_id,
             )
-            return None, full_attention_hit_boundary
+            return None, pending_full_attention_boundary or full_attention_hit_boundary
 
         # Possibly delay the request if any hit chunk is already being loaded.
         if self._chunks_being_loaded:

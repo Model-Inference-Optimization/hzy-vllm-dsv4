@@ -23,7 +23,7 @@ GIB = 1 << 30
 
 
 class NegativeProbeLookupManager(FsAsyncLookupManager):
-    def __init__(self, tier, tier_type, *, max_probes=2048, probe_budget_ms=5.0):
+    def __init__(self, tier, tier_type, *, max_probes=8192, probe_budget_ms=10.0):
         super().__init__(tier, tier_type)
         self.max_probes = max_probes
         self.budget_ns = int(probe_budget_ms * 1_000_000)

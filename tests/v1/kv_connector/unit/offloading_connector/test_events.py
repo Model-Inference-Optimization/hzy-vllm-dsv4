@@ -788,12 +788,9 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
     ctx = ReqContext(req_id="promotion")
     primary.prepare_store([key], ctx)
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
-    assert (
-        OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [key], ctx, req, group, 0
-        )
-        is None
-    )
+    assert OffloadingConnectorScheduler._maximal_prefix_lookup(
+        scheduler, [key], ctx, req, group, 0
+    ) == (1, True)
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
     assert list(tracker.take_events(primary.take_events())) == []
 
@@ -845,12 +842,9 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
 
     primary.prepare_store([failed_key], ctx)
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
-    assert (
-        OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [failed_key], ctx, failed_req, group, 0
-        )
-        is None
-    )
+    assert OffloadingConnectorScheduler._maximal_prefix_lookup(
+        scheduler, [failed_key], ctx, failed_req, group, 0
+    ) == (1, True)
     primary.complete_store([failed_key], ctx, success=False)
     assert list(tracker.take_events(primary.take_events())) == []
     assert primary.lookup(ready_key, ctx) is LookupResult.HIT
@@ -869,12 +863,9 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     for attempt in range(2):
         primary.prepare_store([key], ctx)
-        assert (
-            OffloadingConnectorScheduler._maximal_prefix_lookup(
-                scheduler, [key], ctx, req, group, 0
-            )
-            is None
-        )
+        assert OffloadingConnectorScheduler._maximal_prefix_lookup(
+            scheduler, [key], ctx, req, group, 0
+        ) == (1, True)
         if attempt == 0:
             primary.complete_store([key], ctx, success=False)
     # Drain the old failure only after the retry captured its metadata.
