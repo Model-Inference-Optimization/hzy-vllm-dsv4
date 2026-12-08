@@ -110,25 +110,66 @@ If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs
 
 - If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)
 
-## Local DSV4 version lines
+## DeepSeek-V4-Flash (4× RTX PRO 6000 Blackwell) Optimization & Quickstart
 
-| Branch | Role |
-| --- | --- |
-| `main` | Mirror of upstream vLLM. |
-| `dsv4-0.32` | Frozen 0.32 rollback line based on `base-v0.32.0`. |
-| `dsv4-0.34` | 0.34 adopted code, ported independently from upstream `v0.34.0`. It may include test and documentation commits beyond the latest adopted tag. |
-| `exp/<topic>` | Short-lived candidate branch cut from `dsv4-0.34`. |
+This branch (`dsv4-0.34`, latest release **V8.3**) contains the four-GPU (`4× RTX PRO 6000 Blackwell`, 96 GB, SM120, PCIe 5.0 without NVLink) inference optimizations for `DeepSeek-V4-Flash-0731` built on top of `vLLM 0.34.0`:
 
-Branches identify development lines. Adopted snapshots use `adopted-<date>[-topic]` tags. On adoption, fast-forward the candidate into `dsv4-0.34`, tag the snapshot and delete the candidate branch. On closure, create an `archive/<name>` tag at its tip, verify that the commit is reachable, then delete the branch. This clone's `origin` is upstream vLLM. It has no project remote.
+- **Attention DP4/TP1 + R6 Uneven Dual-Stream Microbatching**: Localizes 5-group KV cache (`1 Full + 2 SWA + 2 Compressor`) per rank and overlaps cross-GPU PCIe MoE collectives across two interleaved CUDA streams (`V4FLASH_DP4_R6_ENABLE=1`, `V4FLASH_MOE_TILE_M32=1`, `B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS=180`).
+- **Five-Group Soft Checkpoints & Three-Tier KV Cache (L0 GPU / L1 Host / L2 Shared `tmpfs`)**: Protects periodic 4,096-token 5-group recovery bundles (`V4FLASH_KV_SOFT_CHECKPOINT=1`), pairs 64 GiB/rank Host DRAM (`--kv-offloading-size 64`) with a cross-rank shared `tmpfs` tier (`vllm.v1.kv_offload.tiering.fs.agentx_tmpfs.AgentXTmpfsTierManager`), and bounds promotion scans via confirmed pending-hit upper bounds.
+- **Recompute-Cost-Aware Routing (`WorkloadRouter`)**: Central IPC routing authority (`vllm.v1.checkpoint_routing.server`) and middleware (`CheckpointRoutingMiddleware`) with 50 ms per-rank workload snapshots and $\beta=4$ recompute cost weighting.
+- **Adaptive DP Prefill Hold, Ready Short-Tail Priority & SRPF**: Synchronizes cross-rank step elapsed times (`400 ms` budget, `1,024`-row threshold) with async Host KV double-buffering; prioritizes ready short tails ($\le 2,048$ uncached tokens) and allocates remaining budget by Shortest Remaining Prefill First (SRPF) while active chunked prefills are in flight.
+- **DSpark K5 SM120 Native 6-Row Indexer & Native Transposed PV Prefill**: Enables SM120 native 6-row paged MQA indexer (`V4FLASH_INDEXER_SM120_NATIVE_NEXT_N=1`) for `num_speculative_tokens=5` (`q_len=6` FULL CUDA Graph replay) and supports the FlashInfer SM120 native transposed PV prefill kernel (`tools/recipes/dsv4/sm120-prefill-native-pv.patch` via `V4FLASH_NATIVE_PV_LIBRARY`).
 
-| Adopted tag | Code snapshot | Runtime |
-| --- | --- | --- |
-| `adopted-2026-11-26-adaptive-prefill` | `636aec952`, current | `~/runtimes/vllm034-dp-prefill-sync-max-elapsed-636aec952-20261126` |
-| `adopted-2026-11-22-heartbeat` | `b29e8fa59`, first rollback | `~/runtimes/vllm034-d8c1375cc-20261123` (built from `d8c1375cc`) |
-| `adopted-2026-11-21-fixed-prefill` | `40b2e9dae`, rollback | `~/runtimes/vllm034-fixed-prefill-40b2e9dae-20261121` |
-| `adopted-2026-11-21` | `f2c2cb6ee`, earlier 0.34 rollback | `~/runtimes/vllm034-checkpoint-f2c2cb6ee-20261119` |
-| `adopted-2026-11-18` | `c63bc4c73`, 0.32 rollback | `~/2026-11-17-uneven-lifetime-event/runtime-uneven-shared-lifetime-event-return` |
+### Launching the 4-GPU V8.3 Service
 
-Adaptive DP prefill hold is enabled by default for single-host MoE DP with fixed ranks, internal load balancing, fault tolerance off, and a prefill scheduling interval of 1. The defaults are a 400 ms TTFT budget, a 1024-row minimum for the head request, and per-step prefill cap off. The `--dp-prefill-*` options override these settings. Pass `--dp-prefill-ttft-budget-ms None` to disable adaptive hold. `V4FLASH_DP_PREFILL_ALIGN` enables the legacy fixed policy when the adaptive budget is unset. Per-step CSV tracing is opt-in.
+1. **Start the shared routing authority** (writes IPC socket configuration to `/tmp/dsv4-stage/shared-config.json`):
 
-The heartbeat rollback uses its original configuration and runtime. See the [adopted configuration and rollback order](../dsv4flash-lab/experiments/STATE.md#当前有效-runtime).
+```bash
+mkdir -p /tmp/dsv4-stage /dev/shm/dsv4-tmpfs-kv
+python -P -m vllm.v1.checkpoint_routing.server \
+  --plan plan.json \
+  --shared-config /tmp/dsv4-stage/shared-config.json \
+  --stage /tmp/dsv4-stage &
+```
+
+2. **Start the 4-GPU `DP4/TP1` vLLM server**:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS=180
+export V4FLASH_DP4_R6_ENABLE=1
+export V4FLASH_AR_DUAL=1
+export V4FLASH_AR_LANES=2
+export V4FLASH_AR_ATTN_SERIAL=1
+export V4FLASH_AR_DUAL_MIN_TOKENS=4096
+export V4FLASH_AR_SCHEDULE=overlap
+export V4FLASH_MOE_TILE_M32=1
+export V4FLASH_KV_SHARED_REPLAY=1
+export V4FLASH_KV_SOFT_CHECKPOINT=1
+export V4FLASH_KV_SOFT_CHECKPOINT_PAGES=18000
+export V4FLASH_INDEXER_SM120_NATIVE_NEXT_N=1
+export DSV4_CHECKPOINT_SHARED_CONFIG=/tmp/dsv4-stage/shared-config.json
+export V4FLASH_WORKLOAD_SNAPSHOTS=/tmp/dsv4-stage/workload
+# Optional: path to sparse_mla_sm120.so built with tools/recipes/dsv4/sm120-prefill-native-pv.patch
+# export V4FLASH_NATIVE_PV_LIBRARY=/path/to/sparse_mla_sm120.so
+
+vllm serve /path/to/DeepSeek-V4-Flash-0731 \
+  --trust-remote-code \
+  --served-model-name deepseek-v4-flash \
+  --host 127.0.0.1 --port 8076 \
+  --tensor-parallel-size 1 --data-parallel-size 4 \
+  --moe-backend b12x \
+  --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
+  --block-size 256 --max-num-seqs 256 --max-model-len 1048576 \
+  --gpu-memory-utilization 0.952 \
+  --max-num-batched-tokens 8192 --max-cudagraph-capture-size 1024 \
+  --enable-prefix-caching --prefix-cache-retention-interval 4096 \
+  --scheduler-reserve-full-isl \
+  --speculative-config '{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic"}' \
+  --tokenizer-mode deepseek_v4 --tool-call-parser deepseek_v4 --enable-auto-tool-choice \
+  --reasoning-parser deepseek_v4 \
+  --renderer-num-workers 4 \
+  --middleware vllm.v1.checkpoint_routing.cache_checkpoint_live.CheckpointRoutingMiddleware \
+  --kv-offloading-size 64 \
+  --kv-transfer-config '{"kv_connector": "OffloadingConnector", "engine_id": "dsv4-v83", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "secondary_tiers": [{"type": "AgentXTmpfsTierManager", "module_path": "vllm.v1.kv_offload.tiering.fs.agentx_tmpfs", "root_dir": "/dev/shm/dsv4-tmpfs-kv", "n_read_threads": 4, "n_write_threads": 4, "locality": "LOCAL", "backpressure": {"backpressure_cls": "vllm.v1.kv_offload.tiering.fs.agentx_tmpfs.TmpfsCapacityDetector", "root_dir": "/dev/shm/dsv4-tmpfs-kv"}}]}}'
+```
